@@ -1,0 +1,111 @@
+{
+  "envs": {
+    "t4": {
+      "label": "Colab T4",
+      "gpu_pattern": "T4",
+      "vram_gb": 15,
+      "cu_per_hour": 1.15,
+      "default_model": "qwen3-4b",
+      "max_ctx": 16384
+    },
+    "l4": {
+      "label": "Colab L4",
+      "gpu_pattern": "L4",
+      "vram_gb": 22,
+      "cu_per_hour": 1.6,
+      "default_model": "qwen3-coder-30b-awq",
+      "max_ctx": 32768
+    },
+    "g4": {
+      "label": "Colab G4",
+      "gpu_pattern": "PRO 6000",
+      "vram_gb": 96,
+      "cu_per_hour": 9.0,
+      "default_model": "qwen3-coder-30b",
+      "max_ctx": 65536
+    }
+  },
+  "models": {
+    "qwen3-4b": {
+      "id": "Qwen/Qwen3-4B-Instruct-2507",
+      "dtype": "half",
+      "quant": "fp16",
+      "vram_gb": 8,
+      "ctx": 16384,
+      "parser": "hermes",
+      "note": "Rápido e leve. Bom para testar o caminho."
+    },
+    "qwen2.5-coder-7b-awq": {
+      "id": "Qwen/Qwen2.5-Coder-7B-Instruct-AWQ",
+      "dtype": "half",
+      "quant": "awq",
+      "vram_gb": 6,
+      "ctx": 16384,
+      "parser": "hermes",
+      "note": "Foco em código. Cabe na T4 com contexto."
+    },
+    "qwen2.5-coder-14b-awq": {
+      "id": "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ",
+      "dtype": "half",
+      "quant": "awq",
+      "vram_gb": 10,
+      "ctx": 32768,
+      "parser": "hermes",
+      "note": "Mais forte que o 7B. Precisa de 24 GB (L4)."
+    },
+    "qwen3-coder-30b-awq": {
+      "id": "cpatonn/Qwen3-Coder-30B-A3B-Instruct-AWQ",
+      "dtype": "half",
+      "quant": "awq",
+      "vram_gb": 18,
+      "ctx": 32768,
+      "parser": "qwen3_coder",
+      "note": "Padrão da L4. MoE 30B em 4 bits, tool call confiável."
+    },
+    "qwen3-coder-30b": {
+      "id": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+      "dtype": "bfloat16",
+      "quant": "bf16",
+      "vram_gb": 62,
+      "ctx": 65536,
+      "parser": "qwen3_coder",
+      "note": "Padrão da G4. Melhor qualidade, contexto de 64k."
+    },
+    "qwen3-32b": {
+      "id": "Qwen/Qwen3-32B",
+      "dtype": "bfloat16",
+      "quant": "bf16",
+      "vram_gb": 66,
+      "ctx": 32768,
+      "parser": "hermes",
+      "note": "Denso 32B. Raciocínio forte, G4."
+    },
+    "gpt-oss-20b": {
+      "id": "openai/gpt-oss-20b",
+      "dtype": "auto",
+      "quant": "mxfp4",
+      "vram_gb": 14,
+      "ctx": 24576,
+      "parser": "openai",
+      "note": "MoE 21B. Cabe na L4 e na G4."
+    },
+    "qwen4-35b-a3b": {
+      "id": "Qwen/Qwen4-35B-A3B",
+      "dtype": "bfloat16",
+      "quant": "bf16",
+      "vram_gb": 73,
+      "ctx": 32768,
+      "parser": "hermes",
+      "note": "Qwen4 MoE 35B/3B, 1M de contexto. 73 GB de pesos + 41 GB do n-gram na RAM do host. Só na G4. vLLM exige build nightly."
+    },
+    "gpt-oss-120b": {
+      "id": "openai/gpt-oss-120b",
+      "dtype": "auto",
+      "quant": "mxfp4",
+      "vram_gb": 64,
+      "ctx": 32768,
+      "parser": "openai",
+      "note": "MoE grande. Só na G4."
+    }
+  }
+}
