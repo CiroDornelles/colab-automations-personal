@@ -39,7 +39,7 @@ execução real na sessão `qwen4` (L4).
   aberto.
 - **Mitigação:** o status é servido por um **statusd HTTP** (porta 8099) exposto
   pelo **mesmo** forward (porta local 18099). Ver `colabctl.py` (`cmd_statusd`,
-  `ensure_statusd`, `colabctl.py:994`) e `colab-access.sh`.
+  `ensure_statusd`, `colabctl.py:1133`) e `colab-access.sh`.
 - **Status:** Mitigado.
 
 ## KI-02 — `statusd` herdava `Q4_CMD=start`
@@ -48,8 +48,8 @@ execução real na sessão `qwen4` (L4).
 - **Causa:** ao ser iniciado a partir do kernel, o filho herdava `Q4_CMD=start`
   e reexecutava `start` em vez de `statusd`.
 - **Mitigação:** `ensure_statusd()` remove todo o env `Q4_*` antes de lançar o
-  filho (`colabctl.py:1008`), e `main()` dá prioridade ao subcomando presente no
-  `argv` (`colabctl.py:1105`). Além disso, `pid_running()` (`colabctl.py:254`)
+  filho (`colabctl.py:1147`), e `main()` dá prioridade ao subcomando presente no
+  `argv` (`colabctl.py:1263`). Além disso, `pid_running()` (`colabctl.py:268`)
   distingue processo vivo de zumbi via `/proc/<pid>/stat`.
 - **Status:** Resolvido.
 
@@ -164,8 +164,8 @@ execução real na sessão `qwen4` (L4).
 - **Sintoma:** `colab exec ... build-cache push` sem Drive montado imprimia
   `An exception has occurred ... SystemExit: 1` no kernel IPython.
 - **Causa:** `colab exec` roda em IPython, que captura `SystemExit` como exceção.
-- **Mitigação:** modo kernel (`kernel=True`, `colabctl.py:1105+`) faz
-  `_build_cache_done()` (`colabctl.py:1034`) apenas retornar, imprimindo
+- **Mitigação:** modo kernel (`kernel=True`, `colabctl.py:1263+`) faz
+  `_build_cache_done()` (`colabctl.py:1177`) apenas retornar, imprimindo
   `[build-cache] OK|FALHOU`. No caminho argparse/SSH o `SystemExit` é mantido.
 - **Status:** Resolvido (validado: falha limpa sem traceback).
 
@@ -177,10 +177,12 @@ execução real na sessão `qwen4` (L4).
   **upload** para o HF exige token de escrita.
 - **Impacto:** o backend HF (escolhido em KI-04) exige token de escrita; o
   download do modelo continua público, sem token.
-- **Solução adotada:** o código lê `Q4_HF_TOKEN` ou `HF_TOKEN` e cria o repo
-  privado automaticamente (`create_repo(exist_ok=True, private=True)`). O token
-  é passado à VM via `--env Q4_HF_TOKEN="$(cat ~/.config/opencode/hf_token)"`
-  (arquivo local com `chmod 600`, nunca versionado).
+- **Solução adotada:** o código lê `Q4_HF_TOKEN`/`HF_TOKEN` **ou**
+  `Q4_HF_TOKEN_FILE` (arquivo na VM com o token) e cria o repo privado
+  automaticamente (`create_repo(exist_ok=True, private=True)`). No Dagu o token
+  vai por arquivo (`/content/.hf_token`, `chmod 600`), fora de `--env`/argv/logs;
+  manualmente, `--env Q4_HF_TOKEN="$(cat ...)"` continua valendo. O arquivo local
+  fica em `~/.config/opencode/hf_token` (`chmod 600`, nunca versionado).
 - **Validação:** push/pull real no HF com build de teste = **PASS** (T-15,
   2026-12-14), incluindo criação do repo privado, upload/download, deref de
   symlink e exec bit.
@@ -191,7 +193,7 @@ execução real na sessão `qwen4` (L4).
 
 - **Sintoma:** nenhum observado (o build funcionou porque `nvcc` já está no PATH).
 - **Causa:** `ensure_build()` monta `env` com `CUDACXX`/`PATH`
-  (`colabctl.py:496-498`), mas `run()` (`colabctl.py:150`) chama
+  (`colabctl.py:625-627`), mas `run()` (`colabctl.py:164`) chama
   `subprocess.run(...)` **sem** `env=`.
 - **Impacto:** potencial — se o `nvcc` não estiver no PATH padrão, o build falha.
 - **Mitigação:** hoje inócua; corrigir passando `env` a `run()`.
@@ -241,21 +243,91 @@ execução real na sessão `qwen4` (L4).
 - **Sintoma:** `[build] Drive não montado; cache ignorado` + `[build-cache]
   FALHOU`.
 - **Causa:** `save_build()` exige `/content/drive/MyDrive` (`drive_ready()`,
-  `colabctl.py:411`).
+  `colabctl.py:425`).
 - **Impacto:** nenhum além de não semear o cache; mensagem é clara.
 - **Mitigação:** montar o Drive antes (bloqueado por KI-04) ou não usar o cache.
 - **Status:** Esperado.
+
+## KI-15 — Dagu `chain`: passo pulado pula os seguintes
+
+- **Sintoma:** no `dagu dry` do `qwen4-up` com `forward=no`, `start_forward` e
+  `smoke` apareciam `skipped` e **`summary` também**; no `qwen4-down` com
+  `terminate=no`, o `confirm` era pulado.
+- **Causa:** em `type: chain`, uma `precondition` de passo falsa marca o passo
+  como `skipped` e a cadeia **não continua** para os passos seguintes.
+- **Mitigação:** não usar `preconditions` de passo para etapas opcionais; testar
+  a condição dentro do próprio `run` e sair com `exit 0` + mensagem "pulado"
+  (`start_forward`, `smoke`, `terminate`, `upload_token`). Preconditions ficaram
+  só no nível do DAG (colab/ssh).
+- **Status:** Contornado (validado no `dagu dry` e na execução local dos trechos).
+
+## KI-16 — Dagu ignora symlinks externos no diretório de DAGs
+
+- **Sintoma:** `dagu ls` avisava `DAG file symlink resolves outside the configured
+  DAG directory; enable dag_discovery.symlinks` e **não listava** os `qwen4-*`.
+- **Causa:** `dag_discovery.symlinks` é `false` por padrão no Dagu 2.28.1;
+  symlinks para fora de `~/.config/dagu/dags` são recusados.
+- **Mitigação:** `dagu/install.sh` grava `dag_discovery: symlinks: true` em
+  `~/.config/dagu/config.yaml` (idempotente). Alternativa: `./dagu/install.sh
+  --copy` (não precisa da opção).
+- **Status:** Contornado (`dagu ls` mostra os 7 DAGs).
+
+## KI-17 — Filas do Dagu vêm desabilitadas
+
+- **Sintoma (potencial):** `qwen4-up` e `qwen4-down` poderiam rodar ao mesmo
+  tempo; o `overlap_policy: skip` só evita duplicata do **mesmo** DAG.
+- **Causa:** o sistema de filas do Dagu não é habilitado por padrão.
+- **Impacto:** concorrência quebraria a conexão SSH única (KI-01) e poderia
+  encerrar a VM no meio do build.
+- **Mitigação:** `dagu/install.sh` grava `queues.enabled: true` e a fila `qwen4`
+  com `max_concurrency: 1`; `qwen4-up/down/status/autostop` usam `queue: qwen4`.
+  `qwen4-kill` fica **fora** da fila de propósito (emergência).
+- **Status:** Contornado (validar no primeiro uso real).
+
+## KI-18 — Sobrevivência do túnel destacado sob o Dagu
+
+- **Sintoma (potencial):** o `ssh -N` iniciado pelo passo `start_forward` via
+  `setsid` pode ser encerrado quando o DAG termina, dependendo de como o Dagu
+  limpa o grupo/cgroup do passo.
+- **Causa:** o túnel é um processo destacado, fora do ciclo de vida do passo.
+- **Mitigação:** `setsid` + PID file em `/tmp/opencode/colab-access-<sess>.pid`;
+  `qwen4-down`/`qwen4-kill` matam por PID. Fallback: abrir manualmente
+  `./colab-access.sh qwen4 18000 8000`.
+- **Status:** **A validar no primeiro `qwen4-up` real.**
+
+## KI-19 — Aviso de `auth.mode` no Dagu
+
+- **Sintoma:** todo comando Dagu imprime
+  `WARN No auth.mode configured — defaulting to 'builtin'`.
+- **Causa:** `~/.config/dagu/config.yaml` não define `auth.mode`.
+- **Impacto:** a UI usa o auth embutido; aceitável em `localhost`, arriscado se
+  exposta na rede.
+- **Mitigação:** manter o bind em `127.0.0.1`; se expor, completar `/setup` ou
+  definir `auth.mode` (e TLS/proxy).
+- **Status:** Aberto (informativo).
+
+## KI-20 — Token HF em arquivo na VM
+
+- **Sintoma:** durante a sessão existe `/content/.hf_token` em claro.
+- **Causa:** opção por arquivo para não colocar o token em `--env`/argv/logs
+  (`Q4_HF_TOKEN_FILE`).
+- **Mitigação:** `chmod 600`; `/content` é efêmero e de uso single-tenant; o
+  token é de escrita e pode ser revogado em huggingface.co/settings/tokens.
+- **Status:** Esperado (trade-off aceito).
 
 ---
 
 ## Referências rápidas
 
-- `colabctl.py:150` — `run()` (não recebe `env`; ver KI-09)
-- `colabctl.py:254` — `pid_running()` (detecta zumbi)
-- `colabctl.py:411` — `drive_ready()`
-- `colabctl.py:423` — `_fix_exec()` (bit de execução)
-- `colabctl.py:444` / `467` — `restore_build()` / `save_build()`
-- `colabctl.py:994` — `ensure_statusd()` (remove env `Q4_*`)
-- `colabctl.py:1034` — `_build_cache_done()` (modo kernel sem traceback)
-- `colabctl.py:1100` — `main()` (prioridade de subcomando no `argv`)
-- README — seções "5. Qwen4 na L4" e "Cache do build no Drive"
+- `colabctl.py:164` — `run()` (não recebe `env`; ver KI-09)
+- `colabctl.py:268` — `pid_running()` (detecta zumbi)
+- `colabctl.py:425` — `drive_ready()`
+- `colabctl.py:437` — `_fix_exec()` (bit de execução)
+- `colabctl.py:568` / `593` — `restore_build()` / `save_build()`
+- `colabctl.py:68` — `Q4_HF_TOKEN_FILE` (token por arquivo; KI-08/KI-20)
+- `colabctl.py:1133` — `ensure_statusd()` (remove env `Q4_*`)
+- `colabctl.py:1177` — `_build_cache_done()` (modo kernel sem traceback)
+- `colabctl.py:1263` — `main()` (prioridade de subcomando no `argv`)
+- `dagu/qwen4-up.yaml` / `qwen4-down.yaml` — pipelines principais
+- `dagu/install.sh` — symlinks + `dag_discovery`/`queues` (KI-16/KI-17)
+- README — seções "5. Qwen4 na L4" e "6. Orquestração com Dagu"

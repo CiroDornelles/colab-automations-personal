@@ -1,0 +1,51 @@
+description: Teste end-to-end do Qwen4 pelo port-forward (models + chat).
+type: chain
+overlap_policy: skip
+working_dir: /home/ciro/Documents/opencode-colab
+shell: bash
+
+params:
+  - name: session
+    type: string
+    default: qwen4
+    description: Nome da sessão do Colab
+  - name: local_port
+    type: integer
+    default: 18000
+    description: Porta local do modelo
+  - name: status_local
+    type: integer
+    default: 18099
+    description: Porta local do status
+  - name: prompt
+    type: string
+    default: "Responda apenas: OK"
+    description: Prompt do teste de chat
+  - name: max_tokens
+    type: integer
+    default: 8
+    description: Limite de tokens da resposta
+
+steps:
+  - id: smoke
+    description: Exige o túnel ativo; mede /v1/models e /v1/chat/completions.
+    run: |
+      set -euo pipefail
+      pidfile="/tmp/opencode/colab-access-${params.session}.pid"
+      if ! { [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; }; then
+        echo "túnel não está ativo; rode: dagu start qwen4-up"
+        exit 1
+      fi
+      base="http://127.0.0.1:${params.local_port}/v1"
+      echo "== /v1/models =="
+      curl -fsS -m 10 "$base/models" | head -c 400
+      echo
+      echo "== /v1/chat/completions =="
+      payload="{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"${params.prompt}\"}],\"max_tokens\":${params.max_tokens},\"temperature\":0}"
+      start="$(date +%s)"
+      resp="$(curl -fsS -m 180 -H 'Content-Type: application/json' -d "$payload" "$base/chat/completions")"
+      end="$(date +%s)"
+      printf '%s\n' "$resp" | head -c 1200
+      echo
+      echo "latência: $((end - start))s"
+      echo "SMOKE OK"

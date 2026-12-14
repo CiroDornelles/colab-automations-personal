@@ -1,0 +1,136 @@
+description: Diagnóstico rápido do ambiente local, token, Dagu e túnel (não altera nada).
+type: chain
+overlap_policy: skip
+working_dir: /home/ciro/Documents/opencode-colab
+shell: bash
+
+params:
+  - name: session
+    type: string
+    default: qwen4
+    description: Nome da sessão do Colab
+  - name: build_cache
+    type: string
+    enum: [hf, off]
+    default: hf
+    description: Cache de build esperado
+  - name: hf_token_file
+    type: string
+    default: /home/ciro/.config/opencode/hf_token
+    description: Token HF local
+  - name: status_local
+    type: integer
+    default: 18099
+    description: Porta local do painel de status
+  - name: local_port
+    type: integer
+    default: 18000
+    description: Porta local do modelo
+  - name: repo_dir
+    type: string
+    default: /home/ciro/Documents/opencode-colab
+    description: Caminho deste repositório na sua máquina
+
+steps:
+  - id: doctor
+    description: Coleta o máximo de sinais e resume no fim.
+    run: |
+      set -uo pipefail
+      problems=0
+      ok()   { printf '  ok   : %s\n' "$*"; }
+      bad()  { printf '  FALHA: %s\n' "$*"; problems=$((problems + 1)); }
+      info() { printf '  info : %s\n' "$*"; }
+
+      echo "== binários =="
+      if command -v colab >/dev/null 2>&1; then
+        ok "colab $(colab --version 2>/dev/null | head -n 1)"
+      else
+        bad "colab não está no PATH"
+      fi
+      if command -v ssh >/dev/null 2>&1; then
+        ok "ssh $(ssh -V 2>&1 | head -n 1)"
+      else
+        bad "ssh não está no PATH"
+      fi
+      DAGU_BIN="$(command -v dagu 2>/dev/null || true)"
+      if [ -z "$DAGU_BIN" ] && [ -x "$HOME/.local/bin/dagu" ]; then
+        DAGU_BIN="$HOME/.local/bin/dagu"
+      fi
+      if [ -n "$DAGU_BIN" ]; then
+        ok "dagu $("$DAGU_BIN" version 2>/dev/null | head -n 1)"
+      else
+        bad "dagu não encontrado (esperado em ~/.local/bin/dagu)"
+      fi
+
+      echo "== arquivos do repo =="
+      if [ -f "${params.repo_dir}/colabctl.py" ]; then
+        ok "colabctl.py presente"
+      else
+        bad "colabctl.py ausente em ${params.repo_dir}"
+      fi
+      if [ -x "${params.repo_dir}/colab-access.sh" ]; then
+        ok "colab-access.sh executável"
+      else
+        bad "colab-access.sh ausente ou sem +x"
+      fi
+      if [ -f "$HOME/.ssh/id_ed25519" ] || [ -f "$HOME/.ssh/id_ecdsa" ]; then
+        ok "chave SSH presente"
+      else
+        bad "sem chave SSH (ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519)"
+      fi
+
+      echo "== token HF =="
+      if [ "${params.build_cache}" = "hf" ]; then
+        if [ -r "${params.hf_token_file}" ]; then
+          ok "token legível ($(wc -c < "${params.hf_token_file}" | tr -d ' ') bytes)"
+        else
+          bad "token ilegível: ${params.hf_token_file}"
+        fi
+      else
+        info "cache=off; token não é necessário"
+      fi
+
+      echo "== Dagu =="
+      if [ -n "$DAGU_BIN" ] && [ -d "${params.repo_dir}/dagu" ]; then
+        if "$DAGU_BIN" validate "${params.repo_dir}/dagu" >/dev/null 2>&1; then
+          ok "dagu validate ${params.repo_dir}/dagu"
+        else
+          bad "dagu validate falhou; rode: dagu validate ${params.repo_dir}/dagu"
+        fi
+      fi
+      if command -v ss >/dev/null 2>&1; then
+        listeners="$(ss -ltnH 2>/dev/null | awk '{print $4}')"
+        for port in "${params.local_port}" "${params.status_local}"; do
+          if printf '%s\n' "$listeners" | grep -qE "[:.]${port}$"; then
+            info "porta ${port} em uso (túnel ou outro processo)"
+          else
+            ok "porta ${port} livre"
+          fi
+        done
+      fi
+
+      echo "== sessões e túnel =="
+      sessions="$(colab sessions 2>/dev/null || true)"
+      if printf '%s\n' "$sessions" | grep -qF "[${params.session}]"; then
+        ok "sessão ${params.session} existe"
+      else
+        info "sessão ${params.session} não existe"
+      fi
+      pidfile="/tmp/opencode/colab-access-${params.session}.pid"
+      if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
+        if curl -fsS -m 3 "http://127.0.0.1:${params.status_local}/json" >/dev/null 2>&1; then
+          ok "túnel ativo e respondendo (modelo em ${params.local_port})"
+        else
+          bad "túnel com PID vivo mas sem resposta; rode qwen4-down"
+        fi
+      else
+        info "túnel não está ativo"
+      fi
+
+      echo
+      if [ "$problems" -eq 0 ]; then
+        echo "RESULTADO: OK"
+      else
+        echo "RESULTADO: ${problems} problema(s)"
+        exit 1
+      fi

@@ -1,0 +1,52 @@
+description: Mostra o estado do Qwen4 (pelo túnel se ativo; senão por SSH).
+type: chain
+queue: qwen4
+overlap_policy: skip
+working_dir: /home/ciro/Documents/opencode-colab
+shell: bash
+
+preconditions:
+  - condition: command -v colab >/dev/null
+
+params:
+  - name: session
+    type: string
+    default: qwen4
+    description: Nome da sessão do Colab
+  - name: status_local
+    type: integer
+    default: 18099
+    description: Porta local do painel de status
+  - name: local_port
+    type: integer
+    default: 18000
+    description: Porta local do modelo
+  - name: repo_dir
+    type: string
+    default: /home/ciro/Documents/opencode-colab
+    description: Caminho deste repositório na sua máquina
+
+steps:
+  - id: status
+    description: Não abre SSH se o túnel estiver ativo (conexão única).
+    run: |
+      set -euo pipefail
+      pidfile="/tmp/opencode/colab-access-${params.session}.pid"
+      if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
+        echo "== via túnel (PID $(cat "$pidfile")) =="
+        if ! curl -fsS -m 5 "http://127.0.0.1:${params.status_local}/" ; then
+          echo
+          echo "túnel vivo mas sem resposta; rode: dagu start qwen4-down"
+          exit 1
+        fi
+        echo
+        echo "baseURL: http://127.0.0.1:${params.local_port}/v1"
+        exit 0
+      fi
+
+      echo "== via SSH =="
+      if ! colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+        echo "sessão '${params.session}' não existe"
+        exit 1
+      fi
+      colab ssh -s "${params.session}" -- "bash -c 'if [ -f /content/colabctl.py ]; then python3 /content/colabctl.py status; else echo \"colabctl.py ausente; rode qwen4-up\"; fi'"

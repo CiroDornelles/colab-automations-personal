@@ -1,0 +1,284 @@
+description: Sobe o Qwen4 na VM do Colab (com cache HF), valida e abre o port-forward.
+type: chain
+queue: qwen4
+overlap_policy: skip
+max_output_size: 20971520
+working_dir: /home/ciro/Documents/opencode-colab
+shell: bash
+
+preconditions:
+  - condition: command -v colab >/dev/null
+  - condition: command -v ssh >/dev/null
+
+params:
+  - name: session
+    type: string
+    default: qwen4
+    description: Nome da sessão do Colab
+  - name: gpu
+    type: string
+    enum: [L4, T4, G4, A100, H100]
+    default: L4
+    description: Tipo de GPU ao criar a sessão
+  - name: profile
+    type: string
+    enum: [128K_MAX_QUALITY, 128K_AGENT, 256K_AGENT, 1M_EXTREME]
+    default: 128K_MAX_QUALITY
+    description: Perfil de contexto/qualidade do llama-server
+  - name: build_cache
+    type: string
+    enum: [hf, off]
+    default: hf
+    description: Onde reaproveitar o build do llama.cpp
+  - name: hf_repo
+    type: string
+    default: cirodornelles/qwen4-llama-build
+    description: Repo privado do HF com o build
+  - name: hf_file
+    type: string
+    default: llama-build.tar.gz
+    description: Arquivo do build no repo HF
+  - name: hf_token_file
+    type: string
+    default: /home/ciro/.config/opencode/hf_token
+    description: Token HF local (enviado para a VM, nunca para argv)
+  - name: forward
+    type: string
+    enum: ["yes", "no"]
+    default: "yes"
+    description: Abrir o port-forward no fim do pipeline
+  - name: smoke
+    type: string
+    enum: ["yes", "no"]
+    default: "yes"
+    description: Testar /v1/models e /v1/chat/completions pelo túnel
+  - name: local_port
+    type: integer
+    default: 18000
+    description: Porta local do modelo
+  - name: remote_port
+    type: integer
+    default: 8000
+    description: Porta do llama-server na VM
+  - name: status_local
+    type: integer
+    default: 18099
+    description: Porta local do painel de status
+  - name: status_remote
+    type: integer
+    default: 8099
+    description: Porta do statusd na VM
+  - name: repo_dir
+    type: string
+    default: /home/ciro/Documents/opencode-colab
+    description: Caminho deste repositório na sua máquina
+
+steps:
+  - id: clear_forward
+    description: Fecha um port-forward antigo para liberar a conexão SSH única.
+    run: |
+      set -euo pipefail
+      pidfile="/tmp/opencode/colab-access-${params.session}.pid"
+      mkdir -p /tmp/opencode
+      if [ -f "$pidfile" ]; then
+        pid="$(cat "$pidfile" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+          echo "encerrando forward antigo (PID $pid)"
+          kill "$pid" 2>/dev/null || true
+          for _ in $(seq 1 20); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.25
+          done
+          kill -9 "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pidfile"
+      fi
+      sleep 2
+      echo "túnel livre"
+
+  - id: preflight_local
+    description: Confere colab/ssh, arquivos do repo e token HF.
+    run: |
+      set -euo pipefail
+      colab --version 2>&1 | head -n 1 || true
+      test -f "${params.repo_dir}/colabctl.py"
+      if [ "${params.forward}" = "yes" ]; then
+        test -x "${params.repo_dir}/colab-access.sh"
+      fi
+      if [ "${params.build_cache}" = "hf" ]; then
+        test -r "${params.hf_token_file}" || {
+          echo "token HF ausente ou ilegível: ${params.hf_token_file}"
+          exit 1
+        }
+        bytes="$(wc -c < "${params.hf_token_file}" | tr -d ' ')"
+        echo "token HF presente (${bytes} bytes)"
+      fi
+      echo "preflight local OK"
+
+  - id: ensure_session
+    description: Reusa a sessão se existir; senão cria uma nova com a GPU pedida.
+    run: |
+      set -euo pipefail
+      if colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+        echo "sessão '${params.session}' já existe"
+      else
+        echo "criando sessão '${params.session}' (GPU ${params.gpu})"
+        colab new -s "${params.session}" --gpu "${params.gpu}"
+      fi
+      colab sessions 2>/dev/null | grep -F "[${params.session}]" || true
+
+  - id: upload_colabctl
+    description: Envia o controlador para a VM.
+    run: |
+      set -euo pipefail
+      colab upload -s "${params.session}" \
+        "${params.repo_dir}/colabctl.py" /content/colabctl.py
+
+  - id: upload_token
+    description: Envia o token HF como arquivo (fora de argv e dos logs).
+    run: |
+      set -euo pipefail
+      if [ "${params.build_cache}" != "hf" ]; then
+        echo "cache=off; token não é necessário"
+        exit 0
+      fi
+      colab upload -s "${params.session}" \
+        "${params.hf_token_file}" /content/.hf_token
+      colab ssh -s "${params.session}" -- chmod 600 /content/.hf_token
+      echo "token enviado para /content/.hf_token (modo 600)"
+
+  - id: preflight_vm
+    description: Checa GPU, RAM, disco e ferramentas dentro da VM.
+    run: |
+      set -euo pipefail
+      colab exec -s "${params.session}" --timeout 0 \
+        --env Q4_CMD=preflight \
+        --env Q4_BUILD_CACHE="${params.build_cache}" \
+        --env Q4_HF_REPO="${params.hf_repo}" \
+        --env Q4_HF_FILE="${params.hf_file}" \
+        --env Q4_HF_TOKEN_FILE=/content/.hf_token \
+        -f "${params.repo_dir}/colabctl.py"
+
+  - id: start_server
+    description: Restaura o build do HF (ou compila), sobe o llama-server e espera ready.
+    timeout_sec: 2400
+    run: |
+      set -euo pipefail
+      colab exec -s "${params.session}" --timeout 0 \
+        --env Q4_CMD=start \
+        --env Q4_PROFILE="${params.profile}" \
+        --env Q4_BUILD_CACHE="${params.build_cache}" \
+        --env Q4_HF_REPO="${params.hf_repo}" \
+        --env Q4_HF_FILE="${params.hf_file}" \
+        --env Q4_HF_TOKEN_FILE=/content/.hf_token \
+        -f "${params.repo_dir}/colabctl.py"
+
+  - id: health_check
+    description: Confirma /health pela VM antes de abrir o túnel.
+    run: |
+      set -euo pipefail
+      for i in $(seq 1 30); do
+        if colab ssh -s "${params.session}" -- \
+          curl -fsS -m 5 "http://127.0.0.1:${params.remote_port}/health" >/dev/null 2>&1; then
+          echo "health OK"
+          exit 0
+        fi
+        sleep 2
+      done
+      echo "health não respondeu após 60s"
+      exit 1
+
+  - id: start_forward
+    description: Abre o port-forward destacado (modelo + status na mesma conexão).
+    run: |
+      set -euo pipefail
+      if [ "${params.forward}" != "yes" ]; then
+        echo "forward=no; túnel não será aberto"
+        exit 0
+      fi
+      mkdir -p /tmp/opencode
+      pidfile="/tmp/opencode/colab-access-${params.session}.pid"
+      logfile="/tmp/opencode/colab-access-${params.session}.log"
+      if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
+        echo "forward já ativo (PID $(cat "$pidfile"))"
+      else
+        setsid bash -c "echo \$\$ > '$pidfile'; exec '${params.repo_dir}/colab-access.sh' '${params.session}' '${params.local_port}' '${params.remote_port}' '${params.status_local}' '${params.status_remote}'" \
+          >"$logfile" 2>&1 </dev/null &
+        for _ in $(seq 1 60); do
+          [ -s "$pidfile" ] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null && break
+          sleep 0.5
+        done
+      fi
+      for _ in $(seq 1 60); do
+        if curl -fsS -m 3 "http://127.0.0.1:${params.status_local}/json" >/dev/null 2>&1; then
+          echo "forward OK: modelo 127.0.0.1:${params.local_port} status 127.0.0.1:${params.status_local}"
+          exit 0
+        fi
+        sleep 1
+      done
+      echo "forward não respondeu; log: $logfile"
+      tail -n 20 "$logfile" 2>/dev/null || true
+      exit 1
+
+  - id: smoke
+    description: Testa modelos e um chat curto pelo túnel.
+    run: |
+      set -euo pipefail
+      if [ "${params.forward}" != "yes" ] || [ "${params.smoke}" != "yes" ]; then
+        echo "smoke desativado (forward=${params.forward}, smoke=${params.smoke})"
+        exit 0
+      fi
+      base="http://127.0.0.1:${params.local_port}/v1"
+      curl -fsS -m 10 "$base/models" >/dev/null
+      echo "models OK"
+      payload='{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Responda apenas: OK"}],"max_tokens":8,"temperature":0}'
+      curl -fsS -m 120 -H 'Content-Type: application/json' -d "$payload" \
+        "$base/chat/completions" >/dev/null
+      echo "chat OK"
+
+  - id: summary
+    description: Mostra o baseURL, o status e o bloco do opencode.
+    run: |
+      set -euo pipefail
+      echo "=================================================="
+      echo " Qwen4 pronto (sessão ${params.session})"
+      echo "=================================================="
+      echo " baseURL : http://127.0.0.1:${params.local_port}/v1"
+      echo " apiKey  : sk-no-key-required"
+      echo " modelo  : qwen4-35b-a3b"
+      echo " status  : http://127.0.0.1:${params.status_local}/  (JSON em /json)"
+      echo " parar   : dagu start qwen4-down"
+      echo
+      echo "Bloco para ~/.config/opencode/opencode.json:"
+      cat <<JSON
+      "colab": {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "Colab L4 (Qwen4)",
+        "options": {
+          "baseURL": "http://127.0.0.1:${params.local_port}/v1",
+          "apiKey": "sk-no-key-required"
+        },
+        "models": {
+          "qwen4-35b-a3b": {
+            "name": "Qwen4-35B-A3B (L4)",
+            "limit": { "context": 131072, "output": 16384 }
+          }
+        }
+      }
+      JSON
+
+handler_on:
+  success:
+    run: |
+      if command -v notify-send >/dev/null 2>&1; then
+        notify-send "Qwen4" "Pipeline up concluído"
+      else
+        echo "SUCESSO: Qwen4 no ar"
+      fi
+  failure:
+    run: |
+      if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical "Qwen4" "Pipeline up FALHOU; veja o passo vermelho. Limpar: dagu start qwen4-down"
+      else
+        echo "FALHA: veja o passo vermelho; limpar com 'dagu start qwen4-down'"
+      fi

@@ -1,0 +1,16 @@
+[Unit]
+Description=Dagu — orquestrador do Qwen4 no Colab
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/dagu start-all
+Restart=on-failure
+RestartSec=5
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h
+
+[Install]
+WantedBy=default.target

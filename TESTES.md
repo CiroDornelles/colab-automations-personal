@@ -131,19 +131,82 @@ Formato: `ID · data · onde · comando · resultado`.
 
 ---
 
+## T-17 · local · pipelines do Dagu (implementação)
+
+- **Arquivos:** `dagu/qwen4-up.yaml`, `qwen4-down.yaml`, `qwen4-status.yaml`,
+  `qwen4-doctor.yaml`, `qwen4-smoke.yaml`, `qwen4-autostop.yaml`,
+  `qwen4-kill.yaml`, `dagu/install.sh`, `dagu/dagu.service`, `dagu/README.md`.
+  `colabctl.py` ganhou `Q4_HF_TOKEN_FILE` (token lido de arquivo na VM, fora de
+  `--env`/argv/logs).
+- **Estrutura:** `type: chain`, `queue: qwen4`, `overlap_policy: skip`; o `up`
+  limpa túnel antigo, faz upload/preflight/start com `--timeout 0`, valida
+  `/health` e só então abre o forward; `down` mata o túnel primeiro. Token
+  enviado para `/content/.hf_token` (`chmod 600`).
+- **Config do Dagu:** `./dagu/install.sh` cria symlinks em
+  `~/.config/dagu/dags` e ajusta `~/.config/dagu/config.yaml` com
+  `dag_discovery.symlinks: true` (KI-16) e `queues.enabled: true` + fila `qwen4`
+  (`max_concurrency: 1`, KI-17). `dagu ls` lista os 7 DAGs
+  (`dagu discovery: qwen4-up visível`).
+- **Validação estática:** `dagu validate dagu` → **7 valid**; `dagu validate
+  ~/.config/dagu/dags` → **13 valid**; `dagu dry` em cada DAG → `Succeeded`;
+  `bash -n` em todos os `run`/handlers (após substituir `${params.*}`) → **ok**;
+  `python3 -m py_compile colabctl.py` + import com `Q4_HF_TOKEN_FILE` → token
+  carregado (`True`).
+- **Validação real (sem GPU):** `dagu start qwen4-doctor` → **Succeeded**
+  (binários, arquivos, chave SSH, token de 37 bytes, portas 18000/18099 livres,
+  sem sessão/túnel). `dagu start qwen4-status` sem sessão → passo `status`
+  **failed** com `stdout` e `exit status 1` visíveis (prova que o passo que
+  falhou aparece no orquestrador). Trechos condicionais testados localmente:
+  `start_forward`/`smoke` com `forward=no`/`smoke=no` e `terminate=no` retornam
+  0 com mensagem de "pulado" (workaround do KI-15); `summary` imprime o bloco
+  do opencode correto.
+- **Resultado:** **PASS (implementação/estrutura/execução local)**. `dry` não
+  executa comandos. Falta o **primeiro `qwen4-up` real na L4** (T-16):
+  build/cache CUDA real, `/health`, túnel e sobrevivência do `setsid` (KI-18).
+
+---
+
+## Pendências (o que falta)
+
+- [ ] **T-16 — primeiro `qwen4-up` real na L4:** build CUDA real (ou restore do
+  HF), `/health`, túnel e `smoke`; medir tempo/consumo (~12 min, ~0,55 CU na
+  primeira vez). Confirmar o restore do cache numa **segunda** VM.
+- [ ] **Confirmar o túnel destacado sob o Dagu** (`setsid`): se o SSH morrer
+  quando o DAG termina, usar o fallback manual `./colab-access.sh` (KI-18).
+- [ ] **Rodar `qwen4-smoke` real** contra o servidor e anotar a latência.
+- [ ] **Autostop:** decidir o horário e descomentar `schedule` em
+  `dagu/qwen4-autostop.yaml`; validar com o scheduler ativo.
+- [ ] **UI persistente (opcional):** instalar/habilitar `dagu/dagu.service`
+  (`systemctl --user`); se expor além de `localhost`, configurar `auth.mode`
+  (KI-19) e bind seguro.
+- [ ] **Commit/push** das mudanças atuais (`README.md`, `TESTES.md`,
+  `colabctl.py`, `dagu/`) — ainda não commitadas.
+- [ ] **Futuro (não implementado):** auto-stop por **inatividade** (exige métrica
+  de última requisição; hoje só há parada por horário/manual).
+
+**Estado em 2026-12-14 (fim da sessão):** nenhuma sessão Colab ativa, nenhum
+túnel (`/tmp/opencode/colab-access-qwen4.pid` ausente), nenhum processo do Dagu
+rodando. Tudo que foi feito está no working tree (sem commit).
+
+---
+
 ## Como retomar após queda de sessão
 
 > **Cache do build:** usar **HF Hub** (`Q4_BUILD_CACHE=hf`) — ver T-14. O caminho
 > pelo Drive está inviável (T-12).
 
-1. `colab new -s qwen4 --gpu L4` (ou reanexar a uma sessão existente).
-2. `colab upload -s qwen4 colabctl.py /content/colabctl.py`
-3. Subir com cache HF (cria o repo privado se preciso):
+1. Caminho orquestrado (recomendado): `dagu start qwen4-up` — faz sessão,
+   upload, token, cache HF, start, health e túnel. Estado: `dagu start
+   qwen4-status`; limpeza: `dagu start qwen4-down`.
+2. Caminho manual: `colab new -s qwen4 --gpu L4` (ou reanexar), depois
    ```bash
-   colab exec -s qwen4 --env Q4_CMD=start \
+   colab upload -s qwen4 colabctl.py /content/colabctl.py
+   colab upload -s qwen4 ~/.config/opencode/hf_token /content/.hf_token
+   colab ssh -s qwen4 -- chmod 600 /content/.hf_token
+   colab exec -s qwen4 --timeout 0 --env Q4_CMD=start \
      --env Q4_BUILD_CACHE=hf \
      --env Q4_HF_REPO=seu-usuario/qwen4-llama-build \
-     --env Q4_HF_TOKEN="$(cat ~/.config/opencode/hf_token)" -f colabctl.py
+     --env Q4_HF_TOKEN_FILE=/content/.hf_token -f colabctl.py
    ```
-4. Conferir: `colab ssh -s qwen4 -- python3 /content/colabctl.py status`
-5. Registrar resultado do T-15 e atualizar este arquivo.
+3. Conferir: `colab ssh -s qwen4 -- python3 /content/colabctl.py status`
+4. Registrar o start real (T-16) e atualizar este arquivo.

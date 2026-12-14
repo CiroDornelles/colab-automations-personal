@@ -1,0 +1,29 @@
+description: Para o Qwen4 e encerra a VM (agendável para evitar custo esquecido).
+type: chain
+queue: qwen4
+overlap_policy: skip
+working_dir: /home/ciro/Documents/opencode-colab
+
+# Descomente para parar todos os dias às 22:00 (requer o scheduler do Dagu ativo).
+# schedule: "0 22 * * *"
+
+params:
+  - name: session
+    type: string
+    default: qwen4
+    description: Nome da sessão do Colab
+  - name: terminate
+    type: string
+    enum: ["yes", "no"]
+    default: "yes"
+    description: Encerrar a VM (yes) ou só parar o servidor (no)
+
+steps:
+  - id: down
+    description: Reaproveita o pipeline qwen4-down.
+    action: dag.run
+    with:
+      dag: qwen4-down
+      params:
+        session: ${params.session}
+        terminate: ${params.terminate}

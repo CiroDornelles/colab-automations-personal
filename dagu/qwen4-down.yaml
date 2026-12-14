@@ -1,0 +1,82 @@
+description: Derruba o port-forward, para o llama-server e (opcional) encerra a VM.
+type: chain
+queue: qwen4
+overlap_policy: skip
+working_dir: /home/ciro/Documents/opencode-colab
+shell: bash
+
+preconditions:
+  - condition: command -v colab >/dev/null
+
+params:
+  - name: session
+    type: string
+    default: qwen4
+    description: Nome da sessão do Colab
+  - name: terminate
+    type: string
+    enum: ["yes", "no"]
+    default: "yes"
+    description: Encerrar a VM do Colab (libera a GPU/cota)
+  - name: repo_dir
+    type: string
+    default: /home/ciro/Documents/opencode-colab
+    description: Caminho deste repositório na sua máquina
+
+steps:
+  - id: stop_forward
+    description: Mata o port-forward pelo PID file e espera a porta liberar.
+    run: |
+      set -euo pipefail
+      pidfile="/tmp/opencode/colab-access-${params.session}.pid"
+      if [ -f "$pidfile" ]; then
+        pid="$(cat "$pidfile" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+          echo "encerrando forward (PID $pid)"
+          kill "$pid" 2>/dev/null || true
+          for _ in $(seq 1 20); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.25
+          done
+          kill -9 "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pidfile"
+      else
+        echo "sem pidfile de forward"
+      fi
+      sleep 2
+      echo "túnel encerrado"
+
+  - id: stop_server
+    description: Para o llama-server e o statusd (idempotente).
+    run: |
+      set -euo pipefail
+      if colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+        colab ssh -s "${params.session}" -- "bash -c 'if [ -f /content/colabctl.py ]; then python3 /content/colabctl.py stop; else echo \"colabctl.py ausente; nada a parar\"; fi'"
+      else
+        echo "sessão '${params.session}' não existe; nada a parar"
+      fi
+
+  - id: terminate
+    description: Encerra a sessão/VM do Colab.
+    run: |
+      set -euo pipefail
+      if [ "${params.terminate}" != "yes" ]; then
+        echo "terminate=no; mantendo a VM"
+        exit 0
+      fi
+      colab stop -s "${params.session}"
+
+  - id: confirm
+    description: Confirma o estado final.
+    run: |
+      set -euo pipefail
+      if colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+        echo "AVISO: sessão '${params.session}' ainda ativa (terminate=${params.terminate})"
+        if [ "${params.terminate}" = "yes" ]; then
+          exit 1
+        fi
+      else
+        echo "sessão '${params.session}' encerrada"
+      fi
+      echo "OK"

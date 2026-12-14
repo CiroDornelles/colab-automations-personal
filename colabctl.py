@@ -65,6 +65,13 @@ HF_REPO = os.environ.get("Q4_HF_REPO", "").strip()
 HF_FILE = os.environ.get("Q4_HF_FILE", "llama-build.tar.gz").strip()
 HF_TOKEN = (os.environ.get("Q4_HF_TOKEN")
             or os.environ.get("HF_TOKEN") or "").strip()
+HF_TOKEN_FILE = os.environ.get("Q4_HF_TOKEN_FILE", "").strip()
+if not HF_TOKEN and HF_TOKEN_FILE and os.path.exists(HF_TOKEN_FILE):
+    try:
+        with open(HF_TOKEN_FILE, encoding="utf-8") as _tok:
+            HF_TOKEN = _tok.read().strip()
+    except OSError:
+        pass
 HF_WORK = os.path.join(BASE, "hf-build")
 
 PROFILES = {

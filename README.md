@@ -11,6 +11,7 @@ O opencode fala com ela como se fosse a OpenAI.
 | `colabctl.py` | Controla o llama-server (Qwen4) na VM: `start`/`status`/`logs`/`stop`, com estado e log auditáveis |
 | `colab-access.sh` | Sua máquina: abre o port-forward SSH (sem túnel público) para o servidor |
 | `colab-watch.sh` | Sua máquina: painel de status via o port-forward |
+| `dagu/` | Pipelines do **Dagu** para subir/parar/checar o Qwen4 com passos visíveis (ver `dagu/README.md`) |
 | `colab-drivemount.py` | Contorna o bug do `colab drivemount` (OAuth → `Connection was lost`) usando o caminho streaming |
 | `presets.json` | Lista de ambientes (t4, l4, g4) e modelos |
 | `run.sh` | Atalho curto para rodar qualquer combinação |
@@ -235,6 +236,8 @@ Variáveis:
 - `Q4_HF_REPO` (ex.: `usuario/qwen4-llama-build`), `Q4_HF_FILE` (default
   `llama-build.tar.gz`)
 - `Q4_HF_TOKEN` ou `HF_TOKEN` (nunca commitar; para a VM vá por `--env`)
+- `Q4_HF_TOKEN_FILE` aponta para um arquivo na VM (ex.: `/content/.hf_token`) —
+  evita o token no `--env`/`ps`; o Dagu já usa esse caminho
 - `Q4_BUILD_CACHE_DIR` (só para `drive`)
 
 > Validado em 2026-12-14 com um build de teste (push/pull real no HF, criação de
@@ -256,3 +259,29 @@ Variáveis:
 
 O forward SSH ocupa a **única** conexão: feche o `./colab-access.sh` antes de
 rodar `colab drivemount`/`colab exec` se der `429`.
+
+## 6. Orquestração com Dagu (opcional)
+
+Os pipelines em `dagu/` fazem o ciclo completo com cada etapa visível no
+orquestrador (e o passo que falhou em vermelho):
+
+```bash
+./dagu/install.sh          # symlink em ~/.config/dagu/dags
+dagu start qwen4-up        # VM + cache HF + servidor + health + túnel + smoke
+dagu start qwen4-status    # pelo túnel, se ativo; senão por SSH
+dagu start qwen4-smoke     # /v1/models + chat curto
+dagu start qwen4-down      # túnel -> servidor -> encerra a VM
+dagu start qwen4-kill      # emergência (não espera a fila)
+```
+
+Há ainda `qwen4-doctor` (diagnóstico) e `qwen4-autostop` (chama o `down`;
+descomente o `schedule` para parar todo dia). Os DAGs respeitam a conexão SSH
+única (túnel por último), usam `queue: qwen4` e enviam o token HF como arquivo
+(`Q4_HF_TOKEN_FILE=/content/.hf_token`), fora do `argv`. Detalhes, parâmetros e
+UI em `dagu/README.md`.
+
+> **Estado (2026-12-14):** pipelines validados com `dagu validate`, `dagu dry`,
+> execução local do `doctor` e falha visível do `status` sem sessão. Falta o
+> primeiro `up` real na L4 (T-16) e confirmar a sobrevivência do túnel (KI-18).
+> Pendências em `TESTES.md`; gotchas do Dagu em `PROBLEMAS-CONHECIDOS.md`
+> (KI-15…KI-20).
