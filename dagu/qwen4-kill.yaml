@@ -4,6 +4,9 @@ overlap_policy: skip
 working_dir: /home/ciro/Documents/opencode-colab
 shell: bash
 
+env:
+  - GOOGLE_APPLICATION_CREDENTIALS: /home/ciro/.config/colab-cli/adc.json
+
 params:
   - name: session
     type: string
@@ -32,8 +35,8 @@ steps:
     description: Encerra a sessão/VM do Colab imediatamente.
     run: |
       set -uo pipefail
-      if colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
-        colab stop -s "${params.session}" || echo "colab stop retornou erro (seguindo)"
+      if colab --auth=adc sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+        colab --auth=adc stop -s "${params.session}" || echo "colab --auth=adc stop retornou erro (seguindo)"
       else
         echo "sessão '${params.session}' não existe"
       fi
@@ -43,11 +46,11 @@ steps:
     run: |
       set -uo pipefail
       for _ in $(seq 1 20); do
-        if ! colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+        if ! colab --auth=adc sessions 2>/dev/null | grep -qF "[${params.session}]"; then
           echo "sessão '${params.session}' encerrada"
           exit 0
         fi
         sleep 1
       done
-      echo "AVISO: sessão '${params.session}' ainda aparece em colab sessions"
+      echo "AVISO: sessão '${params.session}' ainda aparece em colab --auth=adc sessions"
       exit 1

@@ -1,0 +1,104 @@
+================================================================================
+                 ARQUITETURA QWEN4 + DAGU  (visão terminal)
+================================================================================
+
+ MÁQUINA LOCAL                              RUNTIME COLAB (VM L4)
+ ----------------                           -----------------------
+
+ +------------------------------+           +---------------------------+
+ | dagu CLI / UI                |           | kernel IPython            |
+ | ~/.config/dagu/config.yaml   |           |   |                      |
+ |  - dag_discovery.symlinks    |           |   v                      |
+ |  - queues.enabled = true     |           | colabctl.py               |
+ +---------------+--------------+           |  - preflight              |
+                 |                          |  - start / statusd        |
+                 v                          |  - restore/build HF       |
+ +------------------------------+           +------+----------+---------+
+ | fila qwen4                   |                  |          |
+ | max_concurrency = 1          |                  v          v
+ +---------------+--------------+           +---------+  +---------+
+                 |                          | llama-  |  | statusd |
+                 v                          | server  |  | :8099   |
+ +------------------------------+           | :8000   |  +---------+
+ | dagu/qwen4-*.yaml            |           +---------+       ^
+ |  up / down / status /        |                 ^           |
+ |  doctor / smoke /            |                 |           |
+ |  autostop / kill             |                 |           |
+ +---------------+--------------+                 |           |
+                 |                                |           |
+      +----------+-----------+--------------------+-----------+
+      |                      |                    |
+      v                      v                    v
+ +-----------+       +----------------+    +----------------+
+ | hf_token  |       | colab-cli      |    | colab-access.sh|
+ | modo 600  |       | auth:          |    | 18000 -> 8000  |
+ +-----------+       | keyring / ADC  |    | 18099 -> 8099  |
+                     +-------+--------+    +----------------+
+                             |
+             +---------------+----------------+
+             |                                |
+             v                                v
+   GOOGLE OAUTH / COLAB API          HF HUB (repo privado)
+   - cria sessão L4                  cirodornelles/qwen4-llama-build
+   - SSH única                       llama-build.tar.gz
+   - Google Drive / scopes
+
+
+================================================================================
+                 FLUXO DO qwen4-up  —  ONDE QUEBROU
+================================================================================
+
+ [01] clear_forward .............................. OK
+ [02] preflight_local (token 37 bytes) ........... OK
+ [03] ensure_session ............................. FALHA AQUI
+        |
+        |-- colab sessions  (stderr -> /dev/null)
+        |      -> auth falha silenciosamente -> interpretado como "sem sessão"
+        |
+        |-- colab new -s qwen4 --gpu L4
+               -> colab cai no OAuth interativo:
+                  "Enter the authorization code:"
+               -> Dagu não tem TTY/stdin -> "Aborted." -> exit status 1
+        |
+ [04] upload_colabctl ............................ ABORTADO
+ [05] upload_token ................................ ABORTADO
+ [06] preflight_vm ................................ ABORTADO
+ [07] start_server ................................ ABORTADO
+ [08] health_check ................................ ABORTADO
+ [09] start_forward ............................... ABORTADO
+ [10] smoke ....................................... ABORTADO
+ [11] summary ..................................... ABORTADO
+ [onFailure] notify-send .......................... também falhava
+                                                    (sem DISPLAY/DBUS)
+                                                    -> corrigido com "|| true"
+
+
+================================================================================
+                         CAUSA RAIZ E CORREÇÃO
+================================================================================
+
+ CAUSA:
+   O Dagu sanitiza o ambiente e remove:
+       DBUS_SESSION_BUS_ADDRESS
+       XDG_RUNTIME_DIR
+       DISPLAY
+   -> o keyring do GNOME fica inacessível/travado
+   -> o colab-cli não lê o OAuth cacheado
+   -> cai no fluxo InstalledAppFlow, que exige código digitado por humano
+
+ EVIDÊNCIA:
+   env dentro do dagu exec -> só HOME e USER aparecem
+   env -u DBUS... colab sessions -> pede código OAuth
+   dagu exec ... colab --auth=adc whoami -> SUCESSO
+
+ CORREÇÃO APLICADA AOS DAGs:
+   ~/.config/colab-cli/adc.json ............... modo 600, fora do repo
+   GOOGLE_APPLICATION_CREDENTIALS=<esse arquivo>
+   colab --auth=adc ...
+   doctor e status validados sem prompt OAuth; retry do up pendente
+
+ REFERÊNCIAS:
+   dagu/qwen4-up.yaml:121  (ensure_session)
+   dagu/qwen4-up.yaml:125  (sessions com stderr oculto)
+   dagu/qwen4-up.yaml:129  (new com prompt OAuth)
+   dagu/qwen4-up.yaml:277 / :284  (handlers corrigidos)

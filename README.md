@@ -196,7 +196,41 @@ connect pode levar ~30 s. Depois é só colar o bloco do `colabctl.py access` no
 O servidor escuta em `127.0.0.1:8000` e o status em `127.0.0.1:8099` (só local;
 o acesso externo é via SSH).
 
-### Cache do build (Hugging Face Hub) — recomendado
+### Motor pronto (sem compilar) — recomendado
+
+O `start` baixa o binário oficial do `llama.cpp` em vez de compilar. Um tarball
+cobre todas as GPUs do Colab, porque o build usa o conjunto de arquiteturas do
+CMake padrão:
+
+| GPU | Compute capability | Build |
+|---|---|---|
+| T4 | 7.5 | `cuda-12.8` |
+| L4 | 8.9 | `cuda-12.8` |
+| A100 | 8.0 | `cuda-12.8` |
+| H100 | 9.0 | `cuda-12.8` |
+| G4 (RTX PRO 6000) | 12.0 | `cuda-12.8` |
+
+```bash
+colab exec -s qwen4 --env Q4_CMD=engine --env Q4_TAG=b13267 -f colabctl.py
+```
+
+Quatro cuidados, medidos e verificados em 2026-12-14:
+
+- **Não use `latest`.** O release "latest" do llama.cpp publica só
+  `nightly-tag.txt`. Os binários ficam nas tags de build (`b13267`).
+- **Runtime CUDA.** O tarball de 253 MB não traz `libcudart`. Se a VM não tiver
+  `libcudart.so.12`/`libcublas.so.12`, o script baixa o pacote oficial de
+  `cudart` (~594 MB) para o mesmo diretório. O build da ai-dock **não** serve:
+  exige `libnccl.so.2`, que não existe numa VM limpa.
+- **`/usr/lib64-nvidia`.** O Colab guarda `libcuda.so.1` nesse caminho, fora do
+  `LD_LIBRARY_PATH` de processos em background. Sem ele o `llama-server` sobe em
+  CPU sem avisar. O `colabctl.py` já inclui esse caminho e falha se a GPU não
+  aparecer em `--list-devices`.
+- **Porta.** 8080 é do Colab. O servidor usa 8000.
+
+O primeiro request é lento (JIT dos kernels CUDA); depois estabiliza.
+
+### Cache do build (Hugging Face Hub) — legado
 
 Cada VM nova do Colab sobe com `/content` vazio e recompila o `llama.cpp` (~10
 min de CUDA). O **modelo** continua baixando do Hugging Face (rápido via Xet,
@@ -277,11 +311,14 @@ dagu start qwen4-kill      # emergência (não espera a fila)
 Há ainda `qwen4-doctor` (diagnóstico) e `qwen4-autostop` (chama o `down`;
 descomente o `schedule` para parar todo dia). Os DAGs respeitam a conexão SSH
 única (túnel por último), usam `queue: qwen4` e enviam o token HF como arquivo
-(`Q4_HF_TOKEN_FILE=/content/.hf_token`), fora do `argv`. Detalhes, parâmetros e
-UI em `dagu/README.md`.
+(`Q4_HF_TOKEN_FILE=/content/.hf_token`), fora do `argv`. Também chamam o `colab`
+com `--auth=adc` e `GOOGLE_APPLICATION_CREDENTIALS=~/.config/colab-cli/adc.json`
+(modo `600`), porque o Dagu não enxerga o keyring do GNOME (KI-21). Detalhes,
+parâmetros, diagrama ASCII e UI em `dagu/README.md`.
 
 > **Estado (2026-12-14):** pipelines validados com `dagu validate`, `dagu dry`,
-> execução local do `doctor` e falha visível do `status` sem sessão. Falta o
-> primeiro `up` real na L4 (T-16) e confirmar a sobrevivência do túnel (KI-18).
-> Pendências em `TESTES.md`; gotchas do Dagu em `PROBLEMAS-CONHECIDOS.md`
-> (KI-15…KI-20).
+> `doctor` (com checagem de ADC) e `status` falhando como esperado por sessão
+> inexistente — sem prompt OAuth. O primeiro `up` real falhou no `ensure_session`
+> por auth/keyring (KI-21); corrigido via ADC, falta repetir o disparo (T-16) e
+> confirmar a sobrevivência do túnel (KI-18). Pendências em `TESTES.md`;
+> gotchas em `PROBLEMAS-CONHECIDOS.md` (KI-15…KI-22).

@@ -135,7 +135,8 @@ Formato: `ID · data · onde · comando · resultado`.
 
 - **Arquivos:** `dagu/qwen4-up.yaml`, `qwen4-down.yaml`, `qwen4-status.yaml`,
   `qwen4-doctor.yaml`, `qwen4-smoke.yaml`, `qwen4-autostop.yaml`,
-  `qwen4-kill.yaml`, `dagu/install.sh`, `dagu/dagu.service`, `dagu/README.md`.
+  `qwen4-kill.yaml`, `dagu/install.sh`, `dagu/dagu.service`, `dagu/README.md`,
+  `dagu/ARQUITETURA.txt` (diagrama ASCII).
   `colabctl.py` ganhou `Q4_HF_TOKEN_FILE` (token lido de arquivo na VM, fora de
   `--env`/argv/logs).
 - **Estrutura:** `type: chain`, `queue: qwen4`, `overlap_policy: skip`; o `up`
@@ -153,24 +154,79 @@ Formato: `ID · data · onde · comando · resultado`.
   `python3 -m py_compile colabctl.py` + import com `Q4_HF_TOKEN_FILE` → token
   carregado (`True`).
 - **Validação real (sem GPU):** `dagu start qwen4-doctor` → **Succeeded**
-  (binários, arquivos, chave SSH, token de 37 bytes, portas 18000/18099 livres,
-  sem sessão/túnel). `dagu start qwen4-status` sem sessão → passo `status`
-  **failed** com `stdout` e `exit status 1` visíveis (prova que o passo que
-  falhou aparece no orquestrador). Trechos condicionais testados localmente:
+  (binários, ADC legível + `colab --auth=adc whoami`, arquivos, chave SSH, token
+  de 37 bytes, portas 18000/18099 livres, sem sessão/túnel).
+  `dagu start qwen4-status` sem sessão → passo `status` **failed** com
+  `sessão 'qwen4' não existe` (sem prompt OAuth; prova que o passo que falhou
+  aparece no orquestrador). Trechos condicionais testados localmente:
   `start_forward`/`smoke` com `forward=no`/`smoke=no` e `terminate=no` retornam
   0 com mensagem de "pulado" (workaround do KI-15); `summary` imprime o bloco
-  do opencode correto.
+  do opencode correto. O primeiro `up` real falhou por auth/keyring — ver T-18.
 - **Resultado:** **PASS (implementação/estrutura/execução local)**. `dry` não
-  executa comandos. Falta o **primeiro `qwen4-up` real na L4** (T-16):
-  build/cache CUDA real, `/health`, túnel e sobrevivência do `setsid` (KI-18).
+  executa comandos. Falta **repetir o `qwen4-up` real na L4** (T-16) já com o
+  ADC ligado: build/cache CUDA real, `/health`, túnel e `setsid` (KI-18).
+
+---
+
+## T-18 · local · auth do `colab-cli` sob o Dagu (correção)
+
+- **Sintoma:** no primeiro `dagu start qwen4-up` (run
+  `035EYv3eHu2MWCQcknf59b`), o passo `ensure_session` falhou com
+  `Enter the authorization code:` → `Aborted.`; os passos seguintes ficaram
+  `aborted`.
+- **Causa:** o Dagu remove `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` e
+  `DISPLAY`; o keyring fica inacessível/travado (~30s) e o `colab-cli` cai no
+  OAuth `InstalledAppFlow`, que exige stdin humano. O `colab sessions` em
+  `dagu/qwen4-up.yaml:125` falhava com `stderr` oculto e era lido como “sem
+  sessão”; a falha visível aparecia no `colab new` (`dagu/qwen4-up.yaml:129`).
+- **Correção:** `~/.config/colab-cli/adc.json` (modo 600, `type:
+  authorized_user`, fora do repo) derivado do token do keyring. Todos os DAGs
+  que chamam `colab` recebem `GOOGLE_APPLICATION_CREDENTIALS` e usam
+  `colab --auth=adc`. O `qwen4-doctor` agora checa o ADC e o `whoami`. Os
+  handlers `notify-send` ganharam `2>/dev/null || true` (KI-22).
+- **Validação:** `dagu exec -E GOOGLE_APPLICATION_CREDENTIALS=... -- colab
+  --auth=adc whoami` → **Succeeded**; `dagu validate dagu` → **7 valid**;
+  `dagu start qwen4-doctor` → **Succeeded** (`ADC legível` + `whoami` OK);
+  `dagu start qwen4-status` → **failed** apenas por `sessão 'qwen4' não existe`.
+- **Resultado:** **PASS (auth)**. Sem prompt OAuth; o T-16 segue pendente.
+
+---
+
+## T-19 · local · motor pronto em vez de compilar (2026-12-14)
+
+- **Arquivos:** `prebuilt.py` (novo), `colabctl.py` (`Q4_ENGINE`, `engine`,
+  `server_env`, `check_gpu_visible`), `dagu/qwen4-up.yaml` (`engine`,
+  `engine_tag`, `engine_flavor`, passo `install_engine`), `dagu/README.md`.
+- **Descobertas:** o release `latest` do llama.cpp não publica binário (só
+  `nightly-tag.txt`); os binários ficam nas tags `bNNNNN`. O build oficial usa o
+  conjunto de arquiteturas do CMake padrão, então cobre T4 (7.5), L4 (8.9),
+  A100 (8.0), H100 (9.0) e G4 (12.0) com o mesmo tarball. O build da ai-dock
+  **exige `libnccl.so.2`** e não serve para VM limpa. O runtime CUDA vem em
+  tarball separado (~594 MB). No Colab, `libcuda.so.1` está em
+  `/usr/lib64-nvidia`, fora do `LD_LIBRARY_PATH`.
+- **Testes locais (RTX 3070 Ti, sem Colab):**
+  - `py_compile` de `prebuilt.py` e `colabctl.py` → OK.
+  - `prebuilt.py gpu` → cc 8.6, build `cuda-12.8` → OK.
+  - `Q4_CMD=engine Q4_FLAVOR=vulkan` sobre tarball local → instala em
+    `<build>/bin`, `--version` OK, GPU visível (`Vulkan1: ... 3070 Ti`).
+  - Segunda execução → "já instalado", sem download → OK.
+  - `prebuilt.py check` → `flavor: vulkan`, `tag: b13267`, `gpu_visible: true`.
+  - Teste negativo (tarball CUDA sem runtime) → falha com a lista de libs.
+  - `dagu validate` nos 7 DAGs → OK.
+- **Bug achado pelo teste:** o `ldd` não resolve libs vizinhas → todo tarball
+  aparecia como inválido. Corrigido com `server_env()` (LD_LIBRARY_PATH).
+  Também corrigidos: download repetido (cache em `/tmp` ignorado) e escolha da
+  iGPU no lugar da NVIDIA em máquina com duas GPUs.
+- **Pendente (T-20):** rodar o caminho CUDA real na L4 (`engine=prebuilt`),
+  medir tempo de instalação e confirmar `CUDA0` em `--list-devices`.
 
 ---
 
 ## Pendências (o que falta)
 
-- [ ] **T-16 — primeiro `qwen4-up` real na L4:** build CUDA real (ou restore do
-  HF), `/health`, túnel e `smoke`; medir tempo/consumo (~12 min, ~0,55 CU na
-  primeira vez). Confirmar o restore do cache numa **segunda** VM.
+- [ ] **T-16 — `qwen4-up` real na L4 (repetir com ADC):** build CUDA real (ou
+  restore do HF), `/health`, túnel e `smoke`; medir tempo/consumo (~12 min,
+  ~0,55 CU na primeira vez). Confirmar o restore do cache numa **segunda** VM.
 - [ ] **Confirmar o túnel destacado sob o Dagu** (`setsid`): se o SSH morrer
   quando o DAG termina, usar o fallback manual `./colab-access.sh` (KI-18).
 - [ ] **Rodar `qwen4-smoke` real** contra o servidor e anotar a latência.
@@ -179,14 +235,23 @@ Formato: `ID · data · onde · comando · resultado`.
 - [ ] **UI persistente (opcional):** instalar/habilitar `dagu/dagu.service`
   (`systemctl --user`); se expor além de `localhost`, configurar `auth.mode`
   (KI-19) e bind seguro.
-- [ ] **Commit/push** das mudanças atuais (`README.md`, `TESTES.md`,
-  `colabctl.py`, `dagu/`) — ainda não commitadas.
+- [ ] **T-20 — caminho CUDA real na L4:** `dagu start qwen4-up --
+  engine=prebuilt`; conferir `CUDA0` em `--list-devices`, medir o tempo do
+  passo `install_engine` (253 MB, ou 847 MB se faltar `libcudart.so.12`) e o
+  tempo até `ready`.
+- [ ] **Confirmar `engine` nas outras GPUs:** T4 (7.5), A100 (8.0), G4 (12.0)
+  e H100 (9.0), que devem usar o mesmo tarball `cuda-12.8`.
+- [ ] **Commit/push** das mudanças pós-`bc12942` (`README.md`, `TESTES.md`,
+  `PROBLEMAS-CONHECIDOS.md`, `prebuilt.py`, `colabctl.py`, `dagu/*.yaml`,
+  `dagu/README.md`, `dagu/ARQUITETURA.txt`) — ainda não commitadas.
 - [ ] **Futuro (não implementado):** auto-stop por **inatividade** (exige métrica
   de última requisição; hoje só há parada por horário/manual).
 
-**Estado em 2026-12-14 (fim da sessão):** nenhuma sessão Colab ativa, nenhum
-túnel (`/tmp/opencode/colab-access-qwen4.pid` ausente), nenhum processo do Dagu
-rodando. Tudo que foi feito está no working tree (sem commit).
+**Estado em 2026-12-14 (após a correção ADC):** nenhuma sessão Colab ativa,
+nenhum túnel (`/tmp/opencode/colab-access-qwen4.pid` ausente), nenhum `up` em
+andamento. `bc12942` já está em `origin/main`; as mudanças do T-18 estão no
+working tree (sem commit). O ADC vive em `~/.config/colab-cli/adc.json`
+(modo 600, fora do repo).
 
 ---
 

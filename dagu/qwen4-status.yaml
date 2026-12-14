@@ -5,6 +5,9 @@ overlap_policy: skip
 working_dir: /home/ciro/Documents/opencode-colab
 shell: bash
 
+env:
+  - GOOGLE_APPLICATION_CREDENTIALS: /home/ciro/.config/colab-cli/adc.json
+
 preconditions:
   - condition: command -v colab >/dev/null
 
@@ -45,8 +48,8 @@ steps:
       fi
 
       echo "== via SSH =="
-      if ! colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+      if ! colab --auth=adc sessions 2>/dev/null | grep -qF "[${params.session}]"; then
         echo "sessão '${params.session}' não existe"
         exit 1
       fi
-      colab ssh -s "${params.session}" -- "bash -c 'if [ -f /content/colabctl.py ]; then python3 /content/colabctl.py status; else echo \"colabctl.py ausente; rode qwen4-up\"; fi'"
+      colab --auth=adc ssh -s "${params.session}" -- "bash -c 'if [ -f /content/colabctl.py ]; then python3 /content/colabctl.py status; else echo \"colabctl.py ausente; rode qwen4-up\"; fi'"

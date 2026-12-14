@@ -5,6 +5,9 @@ overlap_policy: skip
 working_dir: /home/ciro/Documents/opencode-colab
 shell: bash
 
+env:
+  - GOOGLE_APPLICATION_CREDENTIALS: /home/ciro/.config/colab-cli/adc.json
+
 preconditions:
   - condition: command -v colab >/dev/null
 
@@ -51,8 +54,8 @@ steps:
     description: Para o llama-server e o statusd (idempotente).
     run: |
       set -euo pipefail
-      if colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
-        colab ssh -s "${params.session}" -- "bash -c 'if [ -f /content/colabctl.py ]; then python3 /content/colabctl.py stop; else echo \"colabctl.py ausente; nada a parar\"; fi'"
+      if colab --auth=adc sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+        colab --auth=adc ssh -s "${params.session}" -- "bash -c 'if [ -f /content/colabctl.py ]; then python3 /content/colabctl.py stop; else echo \"colabctl.py ausente; nada a parar\"; fi'"
       else
         echo "sessão '${params.session}' não existe; nada a parar"
       fi
@@ -65,13 +68,13 @@ steps:
         echo "terminate=no; mantendo a VM"
         exit 0
       fi
-      colab stop -s "${params.session}"
+      colab --auth=adc stop -s "${params.session}"
 
   - id: confirm
     description: Confirma o estado final.
     run: |
       set -euo pipefail
-      if colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+      if colab --auth=adc sessions 2>/dev/null | grep -qF "[${params.session}]"; then
         echo "AVISO: sessão '${params.session}' ainda ativa (terminate=${params.terminate})"
         if [ "${params.terminate}" = "yes" ]; then
           exit 1

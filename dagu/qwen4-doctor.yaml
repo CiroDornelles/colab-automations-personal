@@ -4,6 +4,9 @@ overlap_policy: skip
 working_dir: /home/ciro/Documents/opencode-colab
 shell: bash
 
+env:
+  - GOOGLE_APPLICATION_CREDENTIALS: /home/ciro/.config/colab-cli/adc.json
+
 params:
   - name: session
     type: string
@@ -43,10 +46,22 @@ steps:
 
       echo "== binários =="
       if command -v colab >/dev/null 2>&1; then
-        ok "colab $(colab --version 2>/dev/null | head -n 1)"
+        ok "colab $(colab --auth=adc --version 2>/dev/null | head -n 1)"
       else
         bad "colab não está no PATH"
       fi
+      echo "== auth do colab-cli =="
+      if [ -r "$HOME/.config/colab-cli/adc.json" ]; then
+        ok "ADC legível (~/.config/colab-cli/adc.json)"
+      else
+        bad "ADC ausente/ilegível: ~/.config/colab-cli/adc.json"
+      fi
+      if colab --auth=adc whoami >/dev/null 2>&1; then
+        ok "colab --auth=adc whoami"
+      else
+        bad "colab --auth=adc falhou; verifique o ADC"
+      fi
+
       if command -v ssh >/dev/null 2>&1; then
         ok "ssh $(ssh -V 2>&1 | head -n 1)"
       else
@@ -110,7 +125,7 @@ steps:
       fi
 
       echo "== sessões e túnel =="
-      sessions="$(colab sessions 2>/dev/null || true)"
+      sessions="$(colab --auth=adc sessions 2>/dev/null || true)"
       if printf '%s\n' "$sessions" | grep -qF "[${params.session}]"; then
         ok "sessão ${params.session} existe"
       else

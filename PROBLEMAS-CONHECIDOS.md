@@ -315,6 +315,35 @@ execução real na sessão `qwen4` (L4).
   token é de escrita e pode ser revogado em huggingface.co/settings/tokens.
 - **Status:** Esperado (trade-off aceito).
 
+## KI-21 — `colab-cli` sem keyring dentro do Dagu
+
+- **Sintoma:** o primeiro `qwen4-up` falhou no `ensure_session` com
+  `Enter the authorization code:` → `Aborted.`. O `colab sessions` falhava com
+  `stderr` oculto e era lido como “sem sessão”; a falha visível só aparecia no
+  `colab new`.
+- **Causa:** o Dagu remove `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` e
+  `DISPLAY`; o keyring do GNOME fica inacessível/travado (~30s) e o `colab-cli`
+  cai no fluxo OAuth `InstalledAppFlow`, que exige um código digitado por humano.
+- **Impacto:** nenhum DAG que chama `colab` funciona de forma headless; o `up`
+  aborta antes de criar a VM.
+- **Mitigação:** ADC exportado do keyring para `~/.config/colab-cli/adc.json`
+  (modo 600, `type: authorized_user`, fora do repo); os DAGs recebem
+  `GOOGLE_APPLICATION_CREDENTIALS` e chamam `colab --auth=adc`; o `doctor`
+  verifica o ADC e o `whoami`.
+- **Status:** Corrigido (validado em `dagu exec`, `doctor` e `status`); falta
+  validar no `qwen4-up` real.
+
+## KI-22 — `notify-send` falha e mascara o erro real do DAG
+
+- **Sintoma:** o `stderr` final do run mostrava
+  `Failed to show notification: Não foi possível iniciar automaticamente o D-Bus sem X11 $DISPLAY`
+  em vez da causa original do `ensure_session`.
+- **Causa:** o `handler_on.failure` do `qwen4-up` chamava `notify-send` sem
+  `DISPLAY`/D-Bus; o handler também falhava e sobrescrevia o diagnóstico.
+- **Mitigação:** `notify-send ... 2>/dev/null || true` nos handlers de sucesso e
+  falha (`dagu/qwen4-up.yaml:277` e `:284`).
+- **Status:** Resolvido.
+
 ---
 
 ## Referências rápidas
@@ -329,5 +358,10 @@ execução real na sessão `qwen4` (L4).
 - `colabctl.py:1177` — `_build_cache_done()` (modo kernel sem traceback)
 - `colabctl.py:1263` — `main()` (prioridade de subcomando no `argv`)
 - `dagu/qwen4-up.yaml` / `qwen4-down.yaml` — pipelines principais
+- `dagu/qwen4-up.yaml:10` — env `GOOGLE_APPLICATION_CREDENTIALS` (KI-21)
+- `dagu/qwen4-up.yaml:121` / `:125` / `:129` — `ensure_session`, `sessions`,
+  `new`
+- `dagu/qwen4-doctor.yaml:55-60` — checagem do ADC e do `whoami` (KI-21)
 - `dagu/install.sh` — symlinks + `dag_discovery`/`queues` (KI-16/KI-17)
+- `dagu/ARQUITETURA.txt` — diagrama ASCII da arquitetura
 - README — seções "5. Qwen4 na L4" e "6. Orquestração com Dagu"

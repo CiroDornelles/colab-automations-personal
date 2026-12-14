@@ -1,12 +1,14 @@
 # Qwen4 no Dagu
 
 Pipelines YAML que sobem/derrubam o Qwen4 na VM do Colab e mostram cada etapa
-(com o passo que falhou em vermelho) na UI do Dagu.
+(com o passo que falhou em vermelho) na UI do Dagu. Diagrama ASCII em
+`dagu/ARQUITETURA.txt`.
 
 ## Requisitos
 
 - `dagu` (v2.x) no PATH ou em `~/.local/bin/dagu`
 - `colab` CLI e `ssh` no PATH
+- ADC do `colab` em `~/.config/colab-cli/adc.json` (modo 600; KI-21)
 - token HF em `~/.config/opencode/hf_token` (modo 600), se `build_cache=hf`
 - este repositório em `/home/ciro/Documents/opencode-colab` (ou ajuste `repo_dir`
   nos params e o `working_dir` dos YAMLs)
@@ -62,8 +64,16 @@ dagu start qwen4-kill                   # se algo travar
 
 - `session` (qwen4), `gpu` (L4/T4/G4/A100/H100)
 - `profile` (`128K_MAX_QUALITY`, `128K_AGENT`, `256K_AGENT`, `1M_EXTREME`)
-- `build_cache` (`hf`/`off`), `hf_repo`, `hf_file`
-- `hf_token_file` (enviado para `/content/.hf_token`, fora de argv/logs)
+- `engine` (`prebuilt`/`compile`): `prebuilt` baixa o binário pronto do
+  llama.cpp para a GPU; `compile` compila da fonte (caminho antigo)
+- `engine_tag` (`b13267`): tag de build. **Não use `latest`**: o release
+  "latest" do llama.cpp não publica binário
+- `engine_flavor` (`auto`/`cuda-12.8`/`cuda-13.5`/`vulkan`/`cpu`). `auto` escolhe
+  CUDA 12.8, que cobre L4 (8.9), T4 (7.5), A100 (8.0), H100 (9.0) e G4 (12.0)
+- `build_cache` (`hf`/`off`), `hf_repo`, `hf_file`: **legado**, só vale com
+  `engine=compile`
+- `hf_token_file` (enviado para `/content/.hf_token`, fora de argv/logs; só
+  quando `build_cache=hf`)
 - `forward` (`yes`/`no`), `smoke` (`yes`/`no`)
 - `local_port` (18000), `remote_port` (8000), `status_local` (18099), `status_remote` (8099)
 
@@ -72,8 +82,15 @@ dagu start qwen4-kill                   # se algo travar
 - **Conexão SSH única:** o `up` fecha túnel antigo antes de qualquer `colab exec`
   e abre o túnel por último; o `down` mata o túnel primeiro.
 - **Sem concorrência:** `type: chain`, `queue: qwen4`, `overlap_policy: skip`.
+- **Sem compilar:** o `up` instala o binário pronto (passo `install_engine`,
+  ~253 MB; +594 MB de runtime CUDA quando a VM não tem `libcudart.so.12`) e só
+  então sobe o servidor. O `start` ainda compila se `engine=compile`.
+- **GPU visível:** o passo falha se o llama.cpp não listar a GPU (padrão
+  `CUDA0`). Sem isso ele cai em CPU em silêncio.
 - **Build longo:** `colab exec --timeout 0` + `timeout_sec` de 40 min no `start`.
 - **Token:** vai como arquivo (`Q4_HF_TOKEN_FILE`), não em `--env`/argv.
+- **Auth:** `colab --auth=adc` + `GOOGLE_APPLICATION_CREDENTIALS` (KI-21); o
+  keyring do GNOME não funciona no ambiente limpo do Dagu.
 
 ## Autostop
 
@@ -96,11 +113,17 @@ O scheduler do Dagu precisa estar rodando (`dagu start-all` ou o serviço).
   (KI-18); fallback é abrir o `colab-access.sh` na mão.
 - O dashboard do Dagu avisa sobre `auth.mode`; mantenha em `localhost` (KI-19).
 - O token fica em `/content/.hf_token` (modo 600) durante a sessão (KI-20).
+- Auth do `colab` depende do ADC; sem ele o `ensure_session` pede código OAuth
+  (KI-21; corrigido).
+- Handler de notificação falhava sem D-Bus/X11 e mascarava o erro real (KI-22;
+  corrigido com `|| true`).
 
 ## Problemas comuns
 
 - **429 / runtime ocupado:** há túnel ativo; rode `dagu start qwen4-down` (ou
   `qwen4-kill`) antes de `colab ssh`/`exec`.
+- **"Enter the authorization code":** ADC ausente/ilegível; rode
+  `dagu start qwen4-doctor` e verifique `~/.config/colab-cli/adc.json` (KI-21).
 - **Token ausente:** `test -r ~/.config/opencode/hf_token`; o modo é enviado com
   `chmod 600` na VM.
 - **Validar tudo:** `dagu validate dagu/` e `dagu validate ~/.config/dagu/dags`.

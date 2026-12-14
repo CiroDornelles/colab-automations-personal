@@ -6,6 +6,9 @@ max_output_size: 20971520
 working_dir: /home/ciro/Documents/opencode-colab
 shell: bash
 
+env:
+  - GOOGLE_APPLICATION_CREDENTIALS: /home/ciro/.config/colab-cli/adc.json
+
 preconditions:
   - condition: command -v colab >/dev/null
   - condition: command -v ssh >/dev/null
@@ -25,11 +28,24 @@ params:
     enum: [128K_MAX_QUALITY, 128K_AGENT, 256K_AGENT, 1M_EXTREME]
     default: 128K_MAX_QUALITY
     description: Perfil de contexto/qualidade do llama-server
+  - name: engine
+    type: string
+    enum: [prebuilt, compile]
+    default: prebuilt
+    description: "prebuilt: baixa o binário do llama.cpp por GPU (sem compilar) | compile: compila da fonte"
+  - name: engine_tag
+    type: string
+    default: b13267
+    description: Tag de build do llama.cpp (o release 'latest' não publica binário)
+  - name: engine_flavor
+    type: string
+    default: auto
+    description: "auto | cuda-12.8 | cuda-13.5 | vulkan | cpu"
   - name: build_cache
     type: string
     enum: [hf, off]
-    default: hf
-    description: Onde reaproveitar o build do llama.cpp
+    default: off
+    description: Legado. Só vale quando engine=compile (cache do build no HF)
   - name: hf_repo
     type: string
     default: cirodornelles/qwen4-llama-build
@@ -100,7 +116,7 @@ steps:
     description: Confere colab/ssh, arquivos do repo e token HF.
     run: |
       set -euo pipefail
-      colab --version 2>&1 | head -n 1 || true
+      colab --auth=adc --version 2>&1 | head -n 1 || true
       test -f "${params.repo_dir}/colabctl.py"
       if [ "${params.forward}" = "yes" ]; then
         test -x "${params.repo_dir}/colab-access.sh"
@@ -119,20 +135,32 @@ steps:
     description: Reusa a sessão se existir; senão cria uma nova com a GPU pedida.
     run: |
       set -euo pipefail
-      if colab sessions 2>/dev/null | grep -qF "[${params.session}]"; then
+      # Captura stdout+stderr e exige rc=0: se a auth falhar, NÃO criar uma
+      # segunda VM (custo dobrado). Antes o stderr ia para /dev/null e a falha
+      # era lida como "sem sessão".
+      if ! sessoes="$(colab --auth=adc sessions 2>&1)"; then
+        echo "colab sessions FALHOU (auth/ADC). Nada será criado:"
+        printf '%s\n' "$sessoes" | tail -20
+        exit 1
+      fi
+      if printf '%s\n' "$sessoes" | grep -qF "[${params.session}]"; then
         echo "sessão '${params.session}' já existe"
       else
         echo "criando sessão '${params.session}' (GPU ${params.gpu})"
-        colab new -s "${params.session}" --gpu "${params.gpu}"
+        colab --auth=adc new -s "${params.session}" --gpu "${params.gpu}"
       fi
-      colab sessions 2>/dev/null | grep -F "[${params.session}]" || true
+      printf '%s\n' "$sessoes" | grep -F "[${params.session}]" || true
 
   - id: upload_colabctl
-    description: Envia o controlador para a VM.
+    description: Envia o controlador e o instalador do motor para a VM.
     run: |
       set -euo pipefail
-      colab upload -s "${params.session}" \
+      colab --auth=adc upload -s "${params.session}" \
         "${params.repo_dir}/colabctl.py" /content/colabctl.py
+      if [ "${params.engine}" = "prebuilt" ]; then
+        colab --auth=adc upload -s "${params.session}" \
+          "${params.repo_dir}/prebuilt.py" /content/prebuilt.py
+      fi
 
   - id: upload_token
     description: Envia o token HF como arquivo (fora de argv e dos logs).
@@ -142,17 +170,54 @@ steps:
         echo "cache=off; token não é necessário"
         exit 0
       fi
-      colab upload -s "${params.session}" \
+      colab --auth=adc upload -s "${params.session}" \
         "${params.hf_token_file}" /content/.hf_token
-      colab ssh -s "${params.session}" -- chmod 600 /content/.hf_token
+      colab --auth=adc ssh -s "${params.session}" -- chmod 600 /content/.hf_token
       echo "token enviado para /content/.hf_token (modo 600)"
+
+  - id: restart_kernel
+    description: Reinicia o kernel para evitar conexão ociosa/wedged vinda da criação da VM.
+    run: |
+      set -euo pipefail
+      colab --auth=adc restart-kernel -s "${params.session}"
+      echo "kernel reiniciado"
+
+  - id: install_engine
+    description: Baixa o binário do llama.cpp certo para a GPU e confirma que ela aparece.
+    timeout_sec: 1200
+    run: |
+      set -euo pipefail
+      if [ "${params.engine}" != "prebuilt" ]; then
+        echo "engine=${params.engine}; instalação feita no passo start_server"
+        exit 0
+      fi
+      # `auto` = não passar Q4_FLAVOR; o script escolhe pelo compute capability.
+      extra=()
+      if [ "${params.engine_flavor}" != "auto" ]; then
+        extra=(--env Q4_FLAVOR="${params.engine_flavor}")
+      fi
+      # `colab exec` devolve 0 mesmo quando o kernel levanta exceção: sem esta
+      # checagem o passo aparece verde com o motor quebrado.
+      saida="$(colab --auth=adc exec -s "${params.session}" --timeout 600 \
+        --env Q4_CMD=engine \
+        --env Q4_ENGINE=prebuilt \
+        --env Q4_TAG="${params.engine_tag}" \
+        "${extra[@]}" \
+        -f "${params.repo_dir}/colabctl.py" 2>&1)" || true
+      printf '%s\n' "$saida" | sed -e 's/\x1b\[[0-9;]*m//g' | tail -30
+      if printf '%s\n' "$saida" | grep -qE "Traceback \(most recent call last\)|\[prebuilt\] erro"; then
+        echo "FALHA: o kernel levantou exceção no passo engine"
+        exit 1
+      fi
 
   - id: preflight_vm
     description: Checa GPU, RAM, disco e ferramentas dentro da VM.
+    timeout_sec: 300
     run: |
       set -euo pipefail
-      colab exec -s "${params.session}" --timeout 0 \
+      colab --auth=adc exec -s "${params.session}" --timeout 300 \
         --env Q4_CMD=preflight \
+        --env Q4_ENGINE="${params.engine}" \
         --env Q4_BUILD_CACHE="${params.build_cache}" \
         --env Q4_HF_REPO="${params.hf_repo}" \
         --env Q4_HF_FILE="${params.hf_file}" \
@@ -164,9 +229,10 @@ steps:
     timeout_sec: 2400
     run: |
       set -euo pipefail
-      colab exec -s "${params.session}" --timeout 0 \
+      colab --auth=adc exec -s "${params.session}" --timeout 0 \
         --env Q4_CMD=start \
         --env Q4_PROFILE="${params.profile}" \
+        --env Q4_ENGINE="${params.engine}" \
         --env Q4_BUILD_CACHE="${params.build_cache}" \
         --env Q4_HF_REPO="${params.hf_repo}" \
         --env Q4_HF_FILE="${params.hf_file}" \
@@ -178,7 +244,7 @@ steps:
     run: |
       set -euo pipefail
       for i in $(seq 1 30); do
-        if colab ssh -s "${params.session}" -- \
+        if colab --auth=adc ssh -s "${params.session}" -- \
           curl -fsS -m 5 "http://127.0.0.1:${params.remote_port}/health" >/dev/null 2>&1; then
           echo "health OK"
           exit 0
@@ -271,14 +337,14 @@ handler_on:
   success:
     run: |
       if command -v notify-send >/dev/null 2>&1; then
-        notify-send "Qwen4" "Pipeline up concluído"
+        notify-send "Qwen4" "Pipeline up concluído" 2>/dev/null || true
       else
         echo "SUCESSO: Qwen4 no ar"
       fi
   failure:
     run: |
       if command -v notify-send >/dev/null 2>&1; then
-        notify-send -u critical "Qwen4" "Pipeline up FALHOU; veja o passo vermelho. Limpar: dagu start qwen4-down"
+        notify-send -u critical "Qwen4" "Pipeline up FALHOU; veja o passo vermelho. Limpar: dagu start qwen4-down" 2>/dev/null || true
       else
         echo "FALHA: veja o passo vermelho; limpar com 'dagu start qwen4-down'"
       fi

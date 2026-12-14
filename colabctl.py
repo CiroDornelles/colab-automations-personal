@@ -74,6 +74,12 @@ if not HF_TOKEN and HF_TOKEN_FILE and os.path.exists(HF_TOKEN_FILE):
         pass
 HF_WORK = os.path.join(BASE, "hf-build")
 
+# Motor: "prebuilt" baixa o binário do llama.cpp (sem compilar); "compile"
+# compila da fonte como antes. Ver prebuilt.py.
+ENGINE = os.environ.get("Q4_ENGINE", "prebuilt").strip().lower()
+CUDA_RUNTIME = os.path.join(BUILD_DIR, "cuda-runtime")
+DRIVER_LIB_DIRS = ("/usr/lib64-nvidia", "/usr/local/nvidia/lib64")
+
 PROFILES = {
     "128K_MAX_QUALITY": {
         "quant": "UD-IQ4_XS",
@@ -615,10 +621,90 @@ def save_build():
     return True
 
 
+def _prebuilt():
+    """Importa prebuilt.py, que é enviado junto com este arquivo.
+
+    `colab exec` roda em célula IPython: não existe `__file__`.
+    """
+    this = globals().get("__file__") or "/content/colabctl.py"
+    caminhos = [os.path.dirname(os.path.abspath(this)), BASE]
+    for p in caminhos:
+        if p and os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+    import prebuilt
+    return prebuilt
+
+
+def server_env():
+    """Env do llama-server: binário, runtime CUDA e driver NVIDIA.
+
+    O Colab guarda libcuda.so.1 em /usr/lib64-nvidia. Fora do LD_LIBRARY_PATH,
+    o llama.cpp sobe em CPU sem avisar.
+    """
+    libs = [_bin_dir()]
+    if os.path.isdir(CUDA_RUNTIME):
+        try:
+            libs += _prebuilt().runtime_lib_dirs(CUDA_RUNTIME)
+        except Exception:
+            libs.append(CUDA_RUNTIME)
+    libs += [d for d in DRIVER_LIB_DIRS if os.path.isdir(d)]
+    atual = os.environ.get("LD_LIBRARY_PATH")
+    if atual:
+        libs.append(atual)
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(libs))
+    return env
+
+
+def check_gpu_visible():
+    """Falha cedo se o llama.cpp não vê a GPU (evita CPU silencioso)."""
+    try:
+        ok, msg = _prebuilt().verify_gpu(_bin_dir(), server_env())
+    except Exception as e:
+        ok, msg = False, str(e)
+    if ok:
+        say("serve", f"GPU visível: {msg}")
+        return
+    if os.environ.get("Q4_ALLOW_CPU", "").strip().lower() in ("1", "true", "yes"):
+        say("serve", f"AVISO: GPU não visível ({msg}); seguindo em CPU por Q4_ALLOW_CPU")
+        return
+    raise RuntimeError(
+        f"GPU não visível para o llama.cpp ({msg}). Defina LD_LIBRARY_PATH com "
+        f"/usr/lib64-nvidia ou use Q4_ALLOW_CPU=1 para aceitar CPU")
+
+
+def cmd_engine(opts):
+    """Instala o motor pronto e confirma que a GPU aparece."""
+    pb = _prebuilt()
+    tag = getattr(opts, "engine_tag", None) or pb.TAG
+    flavor = getattr(opts, "engine_flavor", None) or None
+    gpu = pb.detect_gpu()
+    say("engine", f"GPU: {gpu.get('name', '?')} | cc {gpu.get('cc', '?')} | "
+                  f"build alvo {flavor or pb.pick_flavor(gpu)}")
+    bindir = pb.install_engine(BUILD_DIR, tag=tag, flavor=flavor)
+    env = server_env()
+    ok, msg = pb.validate(bindir, env)
+    say("engine", f"binário: {'ok' if ok else 'FALHOU'} ({msg})")
+    visivel, detalhe = pb.verify_gpu(bindir, env)
+    write_status(engine={"mode": "prebuilt", "tag": tag, "bindir": bindir,
+                         "gpu": gpu, "gpu_visible": visivel,
+                         "detail": detalhe})
+    if not visivel:
+        raise RuntimeError(f"GPU não visível: {detalhe}")
+    say("engine", f"GPU visível: {detalhe}")
+
+
 def ensure_build():
     if os.path.exists(SERVER):
         say("build", f"binário já existe: {SERVER}")
         return
+    if ENGINE == "prebuilt":
+        try:
+            _prebuilt().install_engine(BUILD_DIR)
+            say("build", f"motor pronto (sem compilar): {SERVER}")
+            return
+        except Exception as e:
+            say("build", f"binário pronto falhou ({e}); compilando da fonte")
     if BUILD_CACHE in ("drive", "hf") and restore_build():
         return
     env = os.environ.copy()
@@ -697,7 +783,8 @@ def start_server(profile):
     cmd = build_command(profile)
     say("serve", "comando: " + " ".join(cmd), command=cmd)
     with open(logpath, "w", encoding="utf-8") as logf:
-        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, text=True)
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                                text=True, env=server_env())
     with open(PIDFILE, "w", encoding="utf-8") as f:
         f.write(str(proc.pid))
     write_status(phase="serve", pid=proc.pid, server_log=logpath,
@@ -844,6 +931,7 @@ def cmd_start(opts):
 
     cmd_preflight(opts)
     ensure_build()
+    check_gpu_visible()
     profile["_model"] = download_model(profile)
     proc, logpath = start_server(profile)
     ok = wait_ready(proc, logpath)
@@ -1231,6 +1319,7 @@ def cmd_build_cache(opts):
 
 COMMANDS = {
     "preflight": cmd_preflight,
+    "engine": cmd_engine,
     "start": cmd_start,
     "status": cmd_status,
     "statusd": cmd_statusd,
@@ -1283,6 +1372,8 @@ def main(argv=None):
             cache_dir=os.environ.get("Q4_BUILD_CACHE_DIR"),
             hf_repo=os.environ.get("Q4_HF_REPO"),
             hf_file=os.environ.get("Q4_HF_FILE"),
+            engine_tag=os.environ.get("Q4_TAG"),
+            engine_flavor=os.environ.get("Q4_FLAVOR"),
             kernel=True,
         )
         dispatch(opts)
@@ -1295,6 +1386,12 @@ def main(argv=None):
     )
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("preflight", help="checa hardware")
+
+    p = sub.add_parser("engine", help="instala o llama.cpp pronto e checa a GPU")
+    p.add_argument("--tag", dest="engine_tag", default=None,
+                   help="tag de build do llama.cpp (padrão: prebuilt.TAG)")
+    p.add_argument("--flavor", dest="engine_flavor", default=None,
+                   choices=["cuda-12.8", "cuda-13.5", "vulkan", "cpu"])
 
     p = sub.add_parser("start", help="sobe/adota o servidor")
     p.add_argument("--profile", default=DEFAULT_PROFILE, choices=list(PROFILES))
