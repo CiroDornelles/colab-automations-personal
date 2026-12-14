@@ -110,13 +110,24 @@ Formato: `ID · data · onde · comando · resultado`.
   **dereferencia** symlink (`libfoo.so` vira arquivo), restaura **exec bit**;
   guardas sem repo/token retornam `False` sem traceback.
 
-## T-15 · real · push/pull no HF (PENDENTE)
-- **Pré-requisito:** token Write em `~/.config/opencode/hf_token` (chmod 600) e
-  repo id (ex.: `usuario/qwen4-llama-build`).
-- **Plano:** rodar `build-cache push` com build falso a partir do PC/venv
-  (`/tmp/opencode/hfvenv`), depois `build-cache pull --dest` e validar; em
-  seguida um `start` real na L4 baixando o build.
-- **Resultado:** _não executado (aguardando token/repo)._
+## T-15 · real · push/pull no HF (PASS em 2026-12-14)
+- **Credencial:** token Write em `~/.config/opencode/hf_token` (modo 600);
+  usuário HF `cirodornelles`. Usei um **repo de teste dedicado**
+  `cirodornelles/qwen4-llama-build-test` (privado, criado automaticamente) para
+  não gravar um build falso no repo de produção.
+- **Push:** `Q4_BASE=/tmp/opencode/hf_base Q4_BUILD_CACHE=hf \
+  Q4_HF_REPO=cirodornelles/qwen4-llama-build-test \
+  Q4_HF_FILE=test-fake.tar.gz /tmp/opencode/hfvenv/bin/python colabctl.py \
+  build-cache push` → **OK**. Repo privado criado; `test-fake.tar.gz` +
+  `META.json` enviados.
+- **Pull:** removi o build local e rodei `build-cache pull --dest .../pulled` →
+  **OK**. `_validate_server` passou; verificação explícita: **exec bit**
+  reaplicado, symlink **dereferenciado** (`libfoo.so` virou arquivo) e conteúdo
+  íntegro.
+- **Status remoto:** `build-cache status` → `hf remote : sim`.
+- **Pendente (T-16):** `start` real na L4 baixando o build CUDA de verdade
+  (não-fake) e subindo o servidor — requer sessão GPU.
+
 
 ---
 

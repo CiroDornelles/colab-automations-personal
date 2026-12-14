@@ -20,7 +20,7 @@ execução real na sessão `qwen4` (L4).
 | KI-05 | Média | Mitigado | Drive FUSE não suporta symlinks; `build/bin` tem vários `.so` |
 | KI-06 | Média | Mitigado | Drive FUSE não preserva bit de execução dos binários |
 | KI-07 | Baixa | Resolvido | `SystemExit` no `colab exec` (IPython) gerava traceback feio |
-| KI-08 | Média | Parcial | VM sem token HF; backend HF pronto, falta token para T-15 |
+| KI-08 | Média | Mitigado | VM sem token HF; token via env e push/pull validados (T-15) |
 | KI-09 | Baixa | Aberto | `ensure_build()` ignora o `env` (CUDACXX/PATH) que monta |
 | KI-10 | Baixa | Esperado | `colab exec` não aceita código inline como argumento |
 | KI-11 | Média | Esperado | `/content` é efêmero → modelo rebaixa a cada VM nova |
@@ -135,7 +135,8 @@ execução real na sessão `qwen4` (L4).
   2. `llama-cpp-python` com wheel CUDA pré-compilada (sem compilar).
   3. Recompilar a cada VM (~10 min).
 - **Status:** **Contorno do crash OK; mount do Drive bloqueado no lado do Colab;
-  cache migrado para HF (T-14 PASS; push/pull real T-15 pendente de token).**
+  cache migrado para HF — T-14 e T-15 (push/pull real) PASS; falta só validar
+  `start` na VM baixando o build CUDA (T-16).**
 
 ## KI-05 — Drive FUSE não suporta symlinks
 
@@ -176,15 +177,15 @@ execução real na sessão `qwen4` (L4).
   **upload** para o HF exige token de escrita.
 - **Impacto:** o backend HF (escolhido em KI-04) exige token de escrita; o
   download do modelo continua público, sem token.
-- **Solução preparada:** o código lê `Q4_HF_TOKEN` ou `HF_TOKEN` e cria o repo
+- **Solução adotada:** o código lê `Q4_HF_TOKEN` ou `HF_TOKEN` e cria o repo
   privado automaticamente (`create_repo(exist_ok=True, private=True)`). O token
   é passado à VM via `--env Q4_HF_TOKEN="$(cat ~/.config/opencode/hf_token)"`
   (arquivo local com `chmod 600`, nunca versionado).
-- **Próximos passos:** você cria o token Write em
-  https://huggingface.co/settings/tokens, salva no arquivo acima e informa o
-  repo id (ex.: `usuario/qwen4-llama-build`) para o teste T-15.
-- **Status:** Parcial — código pronto (T-14); falta a credencial para validar o
-  push/pull real.
+- **Validação:** push/pull real no HF com build de teste = **PASS** (T-15,
+  2026-12-14), incluindo criação do repo privado, upload/download, deref de
+  symlink e exec bit.
+- **Status:** Mitigado — mecanismo validado; falta apenas o `start` real na VM
+  (build CUDA) em T-16.
 
 ## KI-09 — `ensure_build()` ignora o `env` que monta
 

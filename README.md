@@ -237,6 +237,9 @@ Variáveis:
 - `Q4_HF_TOKEN` ou `HF_TOKEN` (nunca commitar; para a VM vá por `--env`)
 - `Q4_BUILD_CACHE_DIR` (só para `drive`)
 
+> Validado em 2026-12-14 com um build de teste (push/pull real no HF, criação de
+> repo privado, deref de symlink e exec bit). Ver T-15 em `TESTES.md`.
+
 ### Cache no Drive (bloqueado)
 
 > **Atenção (2026-12-13):** o mount do Drive via CLI 0.8.0 está **inviável** neste
