@@ -35,7 +35,7 @@ import urllib.request
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-BASE = "/content"
+BASE = os.environ.get("Q4_BASE", "/content")
 STATE = os.path.join(BASE, "state")
 LOGS = os.path.join(BASE, "logs")
 STATUS = os.path.join(STATE, "status.json")
@@ -59,6 +59,13 @@ BUILD_CACHE = os.environ.get("Q4_BUILD_CACHE", "off").strip().lower()
 BUILD_CACHE_DIR = os.environ.get(
     "Q4_BUILD_CACHE_DIR", "/content/drive/MyDrive/qwen4/llama-build")
 BUILD_CACHE_META = os.path.join(BUILD_CACHE_DIR, "META.json")
+
+# Cache do build no Hugging Face Hub (alternativa ao Drive; ver KI-04).
+HF_REPO = os.environ.get("Q4_HF_REPO", "").strip()
+HF_FILE = os.environ.get("Q4_HF_FILE", "llama-build.tar.gz").strip()
+HF_TOKEN = (os.environ.get("Q4_HF_TOKEN")
+            or os.environ.get("HF_TOKEN") or "").strip()
+HF_WORK = os.path.join(BASE, "hf-build")
 
 PROFILES = {
     "128K_MAX_QUALITY": {
@@ -420,6 +427,13 @@ def _cache_bin():
     return os.path.join(BUILD_CACHE_DIR, "bin")
 
 
+def _fix_exec(bindir):
+    for name in ("llama-server", "llama-cli"):
+        p = os.path.join(bindir, name)
+        if os.path.exists(p):
+            os.chmod(p, os.stat(p).st_mode | 0o111)
+
+
 def _validate_server(server):
     if not os.path.exists(server):
         return False
@@ -434,7 +448,119 @@ def _validate_server(server):
         return False
 
 
+def hf_ready():
+    return bool(HF_REPO and HF_TOKEN)
+
+
+def _hf_check():
+    if not HF_REPO:
+        say("build", "Q4_HF_REPO não definido; cache HF ignorado")
+        return False
+    if not HF_TOKEN:
+        say("build", "Q4_HF_TOKEN/HF_TOKEN ausente; cache HF ignorado")
+        return False
+    return True
+
+
+def _hf_lib():
+    try:
+        import huggingface_hub as hh
+    except ImportError:
+        say("build", "instalando huggingface_hub...")
+        run(f"{sys.executable} -m pip install -q huggingface_hub", "build")
+        import huggingface_hub as hh
+    return hh
+
+
+def _tar_dir_to(src, tar):
+    work = os.path.dirname(tar)
+    os.makedirs(work, exist_ok=True)
+    stage = tar + ".d"
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage, exist_ok=True)
+    run(f"cp -rL {src}/. {stage}/", "build")
+    run(f"chmod -R a+rX {stage}", "build")
+    _fix_exec(stage)
+    run(f"tar -C {stage} -czf {tar} .", "build")
+    shutil.rmtree(stage, ignore_errors=True)
+    return tar
+
+
+def _untar_to(tar, dest):
+    os.makedirs(dest, exist_ok=True)
+    run(f"tar -C {dest} -xzf {tar}", "build")
+    run(f"chmod -R a+rX {dest}", "build")
+    _fix_exec(dest)
+
+
+def _save_hf():
+    src = _bin_dir()
+    if not os.path.exists(os.path.join(src, "llama-server")):
+        say("build", "sem binário local para cachear")
+        return False
+    if not _hf_check():
+        return False
+    try:
+        hh = _hf_lib()
+        hh.create_repo(HF_REPO, repo_type="model", token=HF_TOKEN,
+                       exist_ok=True, private=True)
+        tar = _tar_dir_to(src, os.path.join(HF_WORK, HF_FILE))
+        meta = {"cuda": _cuda_version(), "arch": "89", "date": _stamp(),
+                "file": HF_FILE}
+        metap = os.path.join(HF_WORK, "META.json")
+        with open(metap, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2, ensure_ascii=False)
+        api = hh.HfApi()
+        mb = os.path.getsize(tar) / 1e6
+        say("build", f"enviando build para HF {HF_REPO}/{HF_FILE} (~{mb:.0f} MB)")
+        api.upload_file(path_or_fileobj=tar, path_in_repo=HF_FILE,
+                        repo_id=HF_REPO, repo_type="model", token=HF_TOKEN)
+        api.upload_file(path_or_fileobj=metap, path_in_repo="META.json",
+                        repo_id=HF_REPO, repo_type="model", token=HF_TOKEN)
+        say("build", f"build cacheado no HF (CUDA {meta['cuda']})")
+        write_status(build_cache={"transport": "hf", "repo": HF_REPO,
+                                  "file": HF_FILE, "cuda": meta["cuda"],
+                                  "cached": True})
+        return True
+    except Exception as e:
+        say("build", f"falha ao enviar para o HF ({e})")
+        return False
+
+
+def _restore_hf(dest=None):
+    if not _hf_check():
+        return False
+    dst = dest or _bin_dir()
+    try:
+        hh = _hf_lib()
+        say("build", f"baixando build de HF {HF_REPO}/{HF_FILE}")
+        meta = {}
+        try:
+            mp = hh.hf_hub_download(repo_id=HF_REPO, filename="META.json",
+                                    repo_type="model", token=HF_TOKEN)
+            meta = json.load(open(mp, encoding="utf-8"))
+        except Exception:
+            pass
+        tar = hh.hf_hub_download(repo_id=HF_REPO, filename=HF_FILE,
+                                 repo_type="model", token=HF_TOKEN)
+    except Exception as e:
+        say("build", f"HF indisponível ({e}); vou compilar")
+        return False
+    _untar_to(tar, dst)
+    if _validate_server(os.path.join(dst, "llama-server")):
+        say("build", f"build restaurado do HF e válido "
+                     f"(CUDA {meta.get('cuda', '?')}): {os.path.join(dst, 'llama-server')}")
+        write_status(build_cache={"transport": "hf", "repo": HF_REPO,
+                                  "file": HF_FILE, "cuda": meta.get("cuda"),
+                                  "restored": True})
+        return True
+    say("build", "build do HF inválido/incompatível; vou compilar")
+    return False
+
+
 def restore_build():
+    if BUILD_CACHE == "hf":
+        return _restore_hf()
     src = _cache_bin()
     if not os.path.exists(os.path.join(src, "llama-server")):
         return False
@@ -442,10 +568,12 @@ def restore_build():
     os.makedirs(dst, exist_ok=True)
     say("build", f"restaurando build do cache: {src}")
     try:
-        run(f"cp -a {src}/. {dst}/", "build")
+        run(f"cp -rL {src}/. {dst}/", "build")
     except RuntimeError as e:
         say("build", f"falha ao copiar cache ({e}); vou compilar")
         return False
+    run(f"chmod -R a+rX {dst}", "build")
+    _fix_exec(dst)
     server = os.path.join(dst, "llama-server")
     if _validate_server(server):
         say("build", f"build restaurado e válido: {server}")
@@ -456,6 +584,8 @@ def restore_build():
 
 
 def save_build():
+    if BUILD_CACHE == "hf":
+        return _save_hf()
     src = _bin_dir()
     if not os.path.exists(os.path.join(src, "llama-server")):
         say("build", "sem binário local para cachear")
@@ -466,7 +596,9 @@ def save_build():
     dst = _cache_bin()
     os.makedirs(dst, exist_ok=True)
     say("build", f"cacheando build -> {dst}")
-    run(f"cp -a {src}/. {dst}/", "build")
+    run(f"cp -rL {src}/. {dst}/", "build")
+    run(f"chmod -R a+rX {dst}", "build")
+    _fix_exec(dst)
     meta = {"cuda": _cuda_version(), "arch": "89", "date": _stamp()}
     with open(BUILD_CACHE_META, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2, ensure_ascii=False)
@@ -480,7 +612,7 @@ def ensure_build():
     if os.path.exists(SERVER):
         say("build", f"binário já existe: {SERVER}")
         return
-    if BUILD_CACHE == "drive" and restore_build():
+    if BUILD_CACHE in ("drive", "hf") and restore_build():
         return
     env = os.environ.copy()
     env["CUDACXX"] = "/usr/local/cuda/bin/nvcc"
@@ -493,7 +625,7 @@ def ensure_build():
     run(f"cmake --build {BUILD_DIR} --config Release -j $(nproc) "
         "--target llama-server llama-cli", "build")
     say("build", "compilado")
-    if BUILD_CACHE == "drive":
+    if BUILD_CACHE in ("drive", "hf"):
         save_build()
 
 
@@ -645,11 +777,36 @@ def cmd_preflight(opts):
     print(f"  {'disk':<8}: {free_gb:.0f} GB livres")
     for t in ("git", "cmake", "nvcc"):
         print(f"  {t:<8}: {shutil.which(t) or 'NÃO ENCONTRADO'}")
+    if BUILD_CACHE == "hf":
+        if hf_ready():
+            print(f"  {'cache':<8}: hf {HF_REPO}/{HF_FILE}")
+        else:
+            say("preflight", "cache=hf mas Q4_HF_REPO/Q4_HF_TOKEN ausente")
+    elif BUILD_CACHE == "drive":
+        if drive_ready():
+            print(f"  {'cache':<8}: drive montado -> {BUILD_CACHE_DIR}")
+        else:
+            say("preflight", "cache=drive mas Drive não montado; "
+                             "rode: colab drivemount -s <sess>")
     write_status(phase="preflight", gpu=g, ram_gb=round(ram_gb, 1),
                  disk_free_gb=round(free_gb, 1))
 
 
 def cmd_start(opts):
+    global BUILD_CACHE, BUILD_CACHE_DIR, BUILD_CACHE_META, HF_REPO, HF_FILE
+    bc = getattr(opts, "build_cache", None)
+    if bc:
+        BUILD_CACHE = bc.strip().lower()
+    cd = getattr(opts, "cache_dir", None)
+    if cd:
+        BUILD_CACHE_DIR = cd
+        BUILD_CACHE_META = os.path.join(BUILD_CACHE_DIR, "META.json")
+    hr = getattr(opts, "hf_repo", None)
+    if hr:
+        HF_REPO = hr.strip()
+    hf = getattr(opts, "hf_file", None)
+    if hf:
+        HF_FILE = hf.strip()
     name = opts.profile if opts.profile in PROFILES else DEFAULT_PROFILE
     if opts.profile not in PROFILES:
         say("start", f"perfil '{opts.profile}' inválido; usando {DEFAULT_PROFILE}")
@@ -992,30 +1149,62 @@ def ensure_statusd():
 
 
 def _pull_to(dest):
+    if BUILD_CACHE == "hf":
+        ok = _restore_hf(dest)
+        say("build", f"pull para {dest}: {'OK' if ok else 'INVÁLIDO'}")
+        return ok
     src = _cache_bin()
     if not os.path.exists(os.path.join(src, "llama-server")):
         say("build", f"cache vazio: {src}")
-        raise SystemExit(1)
+        return False
     os.makedirs(dest, exist_ok=True)
-    run(f"cp -a {src}/. {dest}/", "build")
+    run(f"cp -rL {src}/. {dest}/", "build")
+    run(f"chmod -R a+rX {dest}", "build")
+    _fix_exec(dest)
     server = os.path.join(dest, "llama-server")
     ok = _validate_server(server)
     say("build", f"pull para {dest}: {'OK' if ok else 'INVÁLIDO'}")
+    return ok
+
+
+def _build_cache_done(opts, ok):
+    print(f"[build-cache] {'OK' if ok else 'FALHOU'}", flush=True)
+    if getattr(opts, "kernel", False):
+        return
     raise SystemExit(0 if ok else 1)
 
 
 def cmd_build_cache(opts):
     action = getattr(opts, "build_action", None) or "status"
-    if action == "push":
-        raise SystemExit(0 if save_build() else 1)
-    if action == "pull":
-        dest = getattr(opts, "dest", None)
-        if dest:
-            _pull_to(dest)
-        raise SystemExit(0 if restore_build() else 1)
+    if action in ("push", "pull"):
+        try:
+            if action == "push":
+                ok = save_build()
+            else:
+                dest = getattr(opts, "dest", None)
+                ok = _pull_to(dest) if dest else restore_build()
+        except Exception as e:
+            say("build-cache", str(e))
+            ok = False
+        _build_cache_done(opts, ok)
+        return
     cached = os.path.join(_cache_bin(), "llama-server")
+    print(f"  transport : {BUILD_CACHE}")
     print(f"  cache_dir : {BUILD_CACHE_DIR}")
     print(f"  drive ok  : {drive_ready()}")
+    if BUILD_CACHE == "hf":
+        print(f"  hf repo   : {HF_REPO or '(não definido)'}")
+        print(f"  hf file   : {HF_FILE}")
+        print(f"  hf token  : {'definido' if HF_TOKEN else 'AUSENTE'}")
+        if hf_ready():
+            try:
+                hh = _hf_lib()
+                exists = hh.HfApi().file_exists(
+                    repo_id=HF_REPO, filename=HF_FILE, repo_type="model",
+                    token=HF_TOKEN)
+                print(f"  hf remote : {'sim' if exists else 'não'}")
+            except Exception as e:
+                print(f"  hf remote : ? ({e})")
     print(f"  local bin : {'sim' if os.path.exists(SERVER) else 'não'}")
     print(f"  cache bin : {'sim' if os.path.exists(cached) else 'não'}")
     if os.path.exists(BUILD_CACHE_META):
@@ -1024,9 +1213,13 @@ def cmd_build_cache(opts):
             print(f"  META      : {json.dumps(meta, ensure_ascii=False)}")
         except Exception:
             pass
-    write_status(build_cache={"dir": BUILD_CACHE_DIR, "drive": drive_ready(),
-                              "local": os.path.exists(SERVER),
-                              "cached": os.path.exists(cached)})
+    try:
+        write_status(build_cache={"transport": BUILD_CACHE, "dir": BUILD_CACHE_DIR,
+                                  "drive": drive_ready(), "hf": hf_ready(),
+                                  "local": os.path.exists(SERVER),
+                                  "cached": os.path.exists(cached)})
+    except Exception:
+        pass
 
 
 COMMANDS = {
@@ -1077,6 +1270,13 @@ def main(argv=None):
             which=os.environ.get("Q4_LOG", "server"),
             lines=int(os.environ.get("Q4_LINES", "50")),
             interval=float(os.environ.get("Q4_INTERVAL", "5")),
+            build_action=os.environ.get("Q4_BUILD_ACTION", "status"),
+            dest=os.environ.get("Q4_CACHE_DEST"),
+            build_cache=os.environ.get("Q4_BUILD_CACHE"),
+            cache_dir=os.environ.get("Q4_BUILD_CACHE_DIR"),
+            hf_repo=os.environ.get("Q4_HF_REPO"),
+            hf_file=os.environ.get("Q4_HF_FILE"),
+            kernel=True,
         )
         dispatch(opts)
         return
@@ -1094,6 +1294,15 @@ def main(argv=None):
     p.add_argument("--restart", action="store_true", help="reinicia mesmo se já estiver no ar")
     p.add_argument("--supervise", dest="supervise", action="store_true",
                    help="fica observando em primeiro plano após 'ready'")
+    p.add_argument("--build-cache", dest="build_cache",
+                   choices=["off", "drive", "hf"], default=None,
+                   help="cachê do build do llama.cpp")
+    p.add_argument("--cache-dir", dest="cache_dir", default=None,
+                   help="diretório do cachê do build (drive)")
+    p.add_argument("--hf-repo", dest="hf_repo", default=None,
+                   help="repo HF do build (ex.: usuario/qwen4-llama-build)")
+    p.add_argument("--hf-file", dest="hf_file", default=None,
+                   help="nome do arquivo do build no HF")
     p.set_defaults(supervise=False)
 
     p = sub.add_parser("status", help="retrato do estado")
@@ -1112,6 +1321,12 @@ def main(argv=None):
 
     sub.add_parser("stop", help="para o servidor")
     sub.add_parser("access", help="imprime baseURL e config do opencode")
+
+    p = sub.add_parser("build-cache", help="cache do build do llama.cpp (Drive ou HF)")
+    p.add_argument("build_action", nargs="?", default="status",
+                   choices=["status", "push", "pull"])
+    p.add_argument("--dest", default=None,
+                   help="(pull) copia para este diretório em vez de build/bin")
 
     args = ap.parse_args(argv)
     if not args.cmd:

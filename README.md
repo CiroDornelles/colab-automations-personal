@@ -10,9 +10,13 @@ O opencode fala com ela como se fosse a OpenAI.
 | `colab_backend.py` | Sobe o vLLM, abre o túnel e imprime a config do opencode |
 | `colabctl.py` | Controla o llama-server (Qwen4) na VM: `start`/`status`/`logs`/`stop`, com estado e log auditáveis |
 | `colab-access.sh` | Sua máquina: abre o port-forward SSH (sem túnel público) para o servidor |
+| `colab-watch.sh` | Sua máquina: painel de status via o port-forward |
+| `colab-drivemount.py` | Contorna o bug do `colab drivemount` (OAuth → `Connection was lost`) usando o caminho streaming |
 | `presets.json` | Lista de ambientes (t4, l4, g4) e modelos |
 | `run.sh` | Atalho curto para rodar qualquer combinação |
 | `COMPARATIVO.md` | Custo e desempenho de cada GPU |
+| `PROBLEMAS-CONHECIDOS.md` | Problemas encontrados (sintoma, causa, mitigação, status) |
+| `TESTES.md` | Diário de testes executados (para não haver retrabalho) |
 | `qwen4_l4_agente.ipynb` | Notebook completo: perfil de contexto (128k a 1M), túnel, tool calling |
 | `qwen4_l4_colab.ipynb` | Notebook anterior, mais simples (32k) |
 
@@ -191,3 +195,61 @@ connect pode levar ~30 s. Depois é só colar o bloco do `colabctl.py access` no
 O servidor escuta em `127.0.0.1:8000` e o status em `127.0.0.1:8099` (só local;
 o acesso externo é via SSH).
 
+### Cache do build (Hugging Face Hub) — recomendado
+
+Cada VM nova do Colab sobe com `/content` vazio e recompila o `llama.cpp` (~10
+min de CUDA). O **modelo** continua baixando do Hugging Face (rápido via Xet,
+~2–3 min); o ganho real está em reaproveitar o **build** entre máquinas.
+
+O build (`bin/` + `META.json`) é empacotado num `tar.gz` (symlinks
+dereferenciados) e enviado para um **repo privado do Hugging Face Hub**. Na
+próxima VM, se o binário restaurado for válido (`ldd` + `--help`), o `start` pula
+a compilação; se for incompatível (imagem/CUDA mudou), **compila normalmente** e
+re-cacheia. Não usa a sua banda (a VM baixa direto do HF).
+
+Pré-requisito (uma vez): crie um token **Write** em
+https://huggingface.co/settings/tokens e salve localmente:
+
+```bash
+mkdir -p ~/.config/opencode
+printf '%s' 'hf_SEU_TOKEN' > ~/.config/opencode/hf_token
+chmod 600 ~/.config/opencode/hf_token
+```
+
+```bash
+# subir usando o cache do build no HF (cria o repo privado se não existir)
+colab exec -s qwen4 --env Q4_CMD=start \
+  --env Q4_PROFILE=128K_MAX_QUALITY \
+  --env Q4_BUILD_CACHE=hf \
+  --env Q4_HF_REPO=seu-usuario/qwen4-llama-build \
+  --env Q4_HF_TOKEN="$(cat ~/.config/opencode/hf_token)" -f colabctl.py
+
+# inspecionar / semear / restaurar manualmente
+colab ssh -s qwen4 -- python3 /content/colabctl.py build-cache status
+colab ssh -s qwen4 -- python3 /content/colabctl.py build-cache push
+colab ssh -s qwen4 -- python3 /content/colabctl.py build-cache pull
+```
+
+Variáveis:
+- `Q4_BUILD_CACHE=off|drive|hf` (default `off`)
+- `Q4_HF_REPO` (ex.: `usuario/qwen4-llama-build`), `Q4_HF_FILE` (default
+  `llama-build.tar.gz`)
+- `Q4_HF_TOKEN` ou `HF_TOKEN` (nunca commitar; para a VM vá por `--env`)
+- `Q4_BUILD_CACHE_DIR` (só para `drive`)
+
+### Cache no Drive (bloqueado)
+
+> **Atenção (2026-12-13):** o mount do Drive via CLI 0.8.0 está **inviável** neste
+> ambiente. O contorno `colab-drivemount.py` elimina o crash
+> `Connection was lost`, mas o `drive.mount` ainda falha com `mount failed`
+> porque o metadata server do Colab devolve **404** em
+> `guest-attributes/auth/user-id` (DriveFS aborta com `CANNOT_START_CORE`).
+> Detalhes e evidências no KI-04 de `PROBLEMAS-CONHECIDOS.md`. Por isso o cache
+> padrão recomendado passou a ser o **HF Hub** (acima).
+>
+> ```bash
+> python3 colab-drivemount.py drivemount -s qwen4   # corrige só o crash do ws
+> ```
+
+O forward SSH ocupa a **única** conexão: feche o `./colab-access.sh` antes de
+rodar `colab drivemount`/`colab exec` se der `429`.
